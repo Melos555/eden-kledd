@@ -1774,6 +1774,45 @@ void MainWindow::InitializeHotkeys() {
             QtCommon::system->GetRenderdocAPI().ToggleCapture();
         }
     });
+    connect_shortcut(QStringLiteral("[Kledd] Frame Recorder (On or Off)"), [this] {
+        if (QtCommon::system == nullptr || !QtCommon::system->IsPoweredOn()) {
+            return;
+        }
+        std::string path;
+        if (QtCommon::system->GetPerfStats().KleddToggleRecorder(path)) {
+            QApplication::beep();
+            // stays up while the recorder is on (0 = no timeout)
+            statusBar()->showMessage(
+                tr("[Kledd] \u25CF REC: frame recorder on. Save Frame Recording adds a checkpoint"),
+                0);
+            return;
+        }
+        QApplication::beep();
+        QApplication::beep();
+        statusBar()->showMessage(
+            path.empty() ? tr("[Kledd] Frame recorder off (nothing to save)")
+                         : tr("[Kledd] Frame recorder off, saved: %1").arg(QString::fromStdString(path)),
+            8000);
+    });
+    connect_shortcut(QStringLiteral("[Kledd] Save Frame Recording"), [this] {
+        if (QtCommon::system == nullptr || !QtCommon::system->IsPoweredOn()) {
+            return;
+        }
+        auto& stats = QtCommon::system->GetPerfStats();
+        if (!stats.KleddIsRecording()) {
+            statusBar()->showMessage(
+                tr("[Kledd] Frame recorder is off: switch it on first (Frame Recorder hotkey)"),
+                6000);
+            return;
+        }
+        const std::string path = stats.KleddSaveRecording();
+        QApplication::beep();
+        statusBar()->showMessage(
+            path.empty() ? tr("[Kledd] \u25CF REC: nothing new to save yet")
+                         : tr("[Kledd] \u25CF REC: checkpoint saved to %1, still recording")
+                               .arg(QString::fromStdString(path)),
+            0);
+    });
     connect_shortcut(QStringLiteral("[Kledd] Gravity Check"), [&] {
         auto* mouse = input_subsystem->GetMouse();
         // During the edge calibration, Gravity Check cancels it (old values are kept)
