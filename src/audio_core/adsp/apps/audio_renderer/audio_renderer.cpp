@@ -5,7 +5,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <thread>
 
 #include "audio_core/adsp/apps/audio_renderer/audio_renderer.h"
 #include "audio_core/audio_core.h"
@@ -129,6 +132,57 @@ void AudioRenderer::CreateSinkStreams() {
     }
 }
 
+namespace {
+/// Renders on a steady 5 ms beat like the console's DSP. Rendering whenever the host callback
+/// freed queue space produced bursts of renders (the callback often takes 1024 frames, over four
+/// renders, at once), and games that feed audio between renders then repeated 10 ms of audio,
+/// heard as clicks. The beat is adjusted to keep the sink queue near a target, so the host's
+/// audio clock and the steady clock can't drift apart. The target is a cushion of 5 buffers
+/// (25 ms) that grows when a hitch nearly drains the queue, so the following hitches don't pop,
+/// and shrinks back once things are calm.
+void PaceRender(const Sink::SinkStream* stream) {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point next{};
+    static Clock::time_point calm_since{};
+    static double average_queued = -1.0;
+    static double target = 5.0;
+    constexpr double MinTarget = 5.0;
+    constexpr double MaxTarget = 12.0;
+    const Clock::time_point now = Clock::now();
+    const double queued = stream ? static_cast<double>(stream->GetQueueSize()) : target;
+    static const bool diag = std::getenv("EDEN_AUDIO_DIAG") != nullptr;
+    const double old_target = target;
+    if (queued < 1.5) {
+        // One step per drain: the renders right after it still see the empty queue.
+        if (now - calm_since > std::chrono::milliseconds(200)) {
+            target = (std::min)(MaxTarget, target + 2.0);
+        }
+        calm_since = now;
+    } else if (now - calm_since > std::chrono::seconds(10) && target > MinTarget) {
+        target -= 1.0;
+        calm_since = now;
+    }
+    if (diag && target != old_target) {
+        LOG_INFO(Audio, "Audio pacing: queue {} buffers, cushion {} -> {} buffers", queued,
+                 old_target, target);
+    }
+    // Smoothed over ~10 renders: the host callback takes about four buffers at once.
+    average_queued = average_queued < 0.0 ? queued : average_queued + (queued - average_queued) * 0.1;
+    // Below the target, refill within a fraction of a second, still evenly spaced.
+    const double scale = std::clamp(1.0 + 0.05 * (average_queued - target), 0.85, 1.1);
+    const auto period = std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double, std::micro>(5000.0 * scale));
+    // Start, a long stall, or the queue nearly empty: render now and restart the beat.
+    if (next == Clock::time_point{} || now - next > std::chrono::milliseconds(50) || queued < 1.5) {
+        next = now;
+    } else {
+        std::this_thread::sleep_until(next);
+    }
+    next += period;
+}
+} // Anonymous namespace
+
+
 void AudioRenderer::Main(std::stop_token stop_token) {
     Common::SetCurrentThreadName("DSP_AudioRenderer_Main");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
@@ -165,6 +219,16 @@ void AudioRenderer::Main(std::stop_token stop_token) {
                    !stop_token.stop_requested()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+            if (system.IsPaused()) {
+                // The output doesn't consume while paused: rendering now would only queue
+                // repeats of the last commands, heard as a buzz on resume.
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                mailbox.Send(Direction::Host, Message::RenderResponse);
+                continue;
+            }
+            // Nomad's steady 5 ms beat. Runs after the stall hold, so a GPU stall restarts the beat
+            // (gap > 50 ms) instead of rendering a burst to catch up.
+            PaceRender(streams[0]);
             std::array<bool, MaxRendererSessions> buffers_reset{};
             std::array<u64, MaxRendererSessions> render_times_taken{};
             const auto start_time{system.CoreTiming().GetGlobalTimeUs().count()};
@@ -202,7 +266,8 @@ void AudioRenderer::Main(std::stop_token stop_token) {
                     max_time = (std::min)(command_buffer.time_limit, max_time);
                     command_list_processor.SetProcessTimeMax(max_time);
 
-                    if (index == 0) {
+                    // Pacing sets the rate; waiting for space is only a safety net.
+                    if (index == 0 && streams[index]->GetQueueSize() > 20) {
                         streams[index]->WaitFreeSpace(stop_token);
                     }
 
@@ -219,11 +284,9 @@ void AudioRenderer::Main(std::stop_token stop_token) {
                     command_buffer.render_time_taken_us = end_time - start_time;
                 }
             }
-            if (!rendered_any) {
-                // Nothing to render (renderer stopped, or held while the game catches up): keep
-                // the host loop at audio-frame pace instead of spinning.
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            }
+            // Nothing rendered (renderer stopped, or held while the game catches up): PaceRender
+            // above already keeps the loop on a 5 ms beat, so no extra sleep here.
+            (void)rendered_any;
             mailbox.Send(Direction::Host, Message::RenderResponse);
         } break;
         default:
