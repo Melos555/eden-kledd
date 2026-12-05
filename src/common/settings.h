@@ -565,8 +565,13 @@ struct Values {
                                                                true};
 
     // eden-kledd v2 golden: BC7 by default (Melos's tested setup, saves video memory)
+    // [Kledd] Android: phone GPUs read ASTC natively and have no BC formats -> upstream default
     SwitchableSetting<AstcRecompression, true> astc_recompression{linkage,
+#ifdef __ANDROID__
+                                                                  AstcRecompression::Uncompressed,
+#else
                                                                   AstcRecompression::Bc7,
+#endif
                                                                   "astc_recompression",
                                                                   Category::RendererAdvanced};
 
@@ -719,7 +724,13 @@ struct Values {
                                                   "kledd_gc_seconds", Category::RendererHacks,
                                                   Specialization::Countable};
     // eden-kledd: with BC7 recompression + GPU ASTC decoding, encode BC7 on the GPU (v2 golden: on)
-    SwitchableSetting<bool> kledd_gpu_bc7{linkage, true, "kledd_gpu_bc7",
+    SwitchableSetting<bool> kledd_gpu_bc7{linkage,
+#ifdef __ANDROID__
+                                          false, // [Kledd] Android: no BC7 on phone GPUs
+#else
+                                          true,
+#endif
+                                          "kledd_gpu_bc7",
                                           Category::RendererHacks};
 
     SwitchableSetting<bool> emulate_bgr565{linkage, false, "emulate_bgr565",
@@ -734,8 +745,13 @@ struct Values {
                                                   Category::RendererHacks,
                                                   Specialization::Default};
 
+    // [Kledd] Android: GPU unswizzle is a PC lab feature, untested on phones -> off
     SwitchableSetting<AsyncUnswizzleMode> async_unswizzle_mode{linkage,
+#ifdef __ANDROID__
+                                                  AsyncUnswizzleMode::Off,
+#else
                                                   AsyncUnswizzleMode::Gpu,
+#endif
                                                   "async_unswizzle_mode",
                                                   Category::RendererHacks,
                                                   Specialization::Default};
@@ -1054,7 +1070,13 @@ struct Values {
 
     // Miscellaneous
     Setting<std::string> log_filter{linkage, "*:Info", "log_filter", Category::Miscellaneous};
-    Setting<bool> log_flush_line{linkage, false, "flush_line", Category::Miscellaneous, Specialization::Default, true, true};
+    Setting<bool> log_flush_line{linkage,
+#ifdef __ANDROID__
+                                  true, // [Kledd] Android: write every line so crash logs aren't cut off
+#else
+                                  false,
+#endif
+                                  "flush_line", Category::Miscellaneous, Specialization::Default, true, true};
     Setting<bool> censor_username{linkage, true, "censor_username", Category::Miscellaneous};
     Setting<bool> first_launch{linkage, true, "first_launch", Category::Miscellaneous};
 
