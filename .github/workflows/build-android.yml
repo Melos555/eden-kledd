@@ -1,0 +1,82 @@
+name: Build Eden Kledd (Android)
+
+# Builds on every push to a kledd-android* branch, or on request
+# (Actions > Build Eden Kledd (Android) > Run workflow, pick the branch).
+# Output: an arm64 APK named "Eden Kledd" (package dev.eden.eden_emulator.kledd),
+# which installs next to regular Eden.
+on:
+  push:
+    branches:
+      - 'kledd-android*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Android NDK, build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build glslang-tools
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" > /dev/null
+
+      - name: Build APK
+        env:
+          GIT_TAG_NAME: kledd-${{ github.run_number }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cd src/android
+          chmod +x ./gradlew
+          set +e
+          ./gradlew assembleMainlineRelease \
+            -Dorg.gradle.workers.max=$(nproc) \
+            -PYUZU_ANDROID_ARGS="-DENABLE_UPDATE_CHECKER=OFF" \
+            -Pnightly=false > "$GITHUB_WORKSPACE/build.log" 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            msg=$(grep -E -B2 -A4 'error:|FAILED|What went wrong' "$GITHUB_WORKSPACE/build.log" | head -40)
+            [ -z "$msg" ] && msg=$(tail -40 "$GITHUB_WORKSPACE/build.log")
+            msg=${msg//'%'/'%25'}; msg=${msg//$'\n'/'%0A'}
+            echo "::error title=Build failed::$msg"
+            exit $code
+          fi
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find src/android/app/build/outputs/apk -name '*.apk' -exec cp {} out/ \;
+          ls -la out
+          test -n "$(ls out/*.apk 2>/dev/null)"
+          for f in out/*.apk; do mv "$f" "out/eden-kledd-android-${GITHUB_RUN_NUMBER}.apk"; break; done
+
+      - name: Name the download after the build
+        run: |
+          branch="${GITHUB_REF_NAME#kledd-}"
+          echo "ARTIFACT_NAME=#${GITHUB_RUN_NUMBER} [${branch} ${GITHUB_SHA::7}] apk" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT_NAME }}
+          path: out/*.apk
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log

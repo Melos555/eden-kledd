@@ -64,6 +64,13 @@ void Java_org_yuzu_yuzu_1emu_utils_NativeConfig_reloadGlobalConfig(JNIEnv* env, 
 }
 
 void Java_org_yuzu_yuzu_1emu_utils_NativeConfig_saveGlobalConfig(JNIEnv* env, jobject obj) {
+    // [Kledd] Android can rebuild the emulation screen and replay Quick Settings switches
+    // before/after the config is loaded; saving then dereferenced a null config (Pixel 10 Pro
+    // tombstones, Dec 5 2026: Config::SaveValues()+32, fault addr 0x30).
+    if (!global_config) {
+        LOG_WARNING(Frontend, "[Kledd] saveGlobalConfig skipped: global config not loaded");
+        return;
+    }
     global_config->AndroidConfig::SaveAllValues();
 }
 
@@ -83,6 +90,11 @@ jboolean Java_org_yuzu_yuzu_1emu_utils_NativeConfig_isPerGameConfigLoaded(JNIEnv
 }
 
 void Java_org_yuzu_yuzu_1emu_utils_NativeConfig_savePerGameConfig(JNIEnv* env, jobject obj) {
+    // [Kledd] See saveGlobalConfig: same null-config crash path.
+    if (!per_game_config) {
+        LOG_WARNING(Frontend, "[Kledd] savePerGameConfig skipped: per-game config not loaded");
+        return;
+    }
     per_game_config->AndroidConfig::SaveAllValues();
 }
 
