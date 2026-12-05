@@ -562,6 +562,7 @@ class SettingsFragmentPresenter(
             add(HeaderSetting(R.string.kledd_header))
             add(IntSetting.KLEDD_ASYNC_UNSWIZZLE_MODE.key)
             add(IntSetting.KLEDD_ASTC_RECOMPRESSION.key)
+            add(BooleanSetting.KLEDD_STORAGE_FORMAT_FIX.key)
             add(BooleanSetting.KLEDD_GPU_BC7.key)
             add(BooleanSetting.RENDERER_ASYNCHRONOUS_SHADERS.key)
             add(IntSetting.ANDROID_PIPELINE_WORKERS.key)

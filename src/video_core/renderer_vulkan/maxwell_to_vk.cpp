@@ -319,7 +319,15 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
         }
         break;
     }
-    return {device.GetSupportedFormat(tuple.format, usage, format_type), attachable, storage};
+    const VkFormat chosen = device.GetSupportedFormat(tuple.format, usage, format_type);
+    // [Kledd] Never create storage images in a format the GPU can't use as storage (Vulkan
+    // forbids it; PowerVR: BGRA8/ABGR8 have no storage support -> undefined results).
+    if (storage && format_type == FormatType::Optimal &&
+        Settings::values.kledd_storage_format_fix.GetValue() &&
+        !device.IsFormatSupported(chosen, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, format_type)) {
+        return {chosen, attachable, false};
+    }
+    return {chosen, attachable, storage};
 }
 
 VkShaderStageFlagBits ShaderStage(Shader::Stage stage) {

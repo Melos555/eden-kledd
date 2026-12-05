@@ -733,6 +733,12 @@ struct Values {
                                           "kledd_gpu_bc7",
                                           Category::RendererHacks};
 
+    // [Kledd] PowerVR: ABGR8 formats can't be storage images there. On: use the byte-identical
+    // RGBA8 format instead, and never ask for storage on a format that can't do it.
+    // No effect on GPUs where ABGR8 storage works (PC).
+    SwitchableSetting<bool> kledd_storage_format_fix{linkage, true, "kledd_storage_format_fix",
+                                                     Category::RendererHacks};
+
     SwitchableSetting<bool> emulate_bgr565{linkage, false, "emulate_bgr565",
                                             Category::RendererHacks};
 

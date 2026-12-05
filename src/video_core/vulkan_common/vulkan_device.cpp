@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <chrono>
 #include <filesystem>
@@ -866,6 +867,27 @@ VkFormat Device::GetSupportedFormat(VkFormat wanted_format, VkFormatFeatureFlags
                                     FormatType format_type) const {
     if (IsFormatSupported(wanted_format, wanted_usage, format_type)) {
         return wanted_format;
+    }
+    // [Kledd] A8B8G8R8_*_PACK32 and R8G8B8A8_* store identical bytes (R,G,B,A) on little-endian
+    // hosts. PowerVR supports storage on R8G8B8A8 but not on A8B8G8R8.
+    if (Settings::values.kledd_storage_format_fix.GetValue()) {
+        VkFormat twin = VK_FORMAT_UNDEFINED;
+        switch (wanted_format) {
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32: twin = VK_FORMAT_R8G8B8A8_UNORM; break;
+        case VK_FORMAT_A8B8G8R8_SNORM_PACK32: twin = VK_FORMAT_R8G8B8A8_SNORM; break;
+        case VK_FORMAT_A8B8G8R8_UINT_PACK32: twin = VK_FORMAT_R8G8B8A8_UINT; break;
+        case VK_FORMAT_A8B8G8R8_SINT_PACK32: twin = VK_FORMAT_R8G8B8A8_SINT; break;
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32: twin = VK_FORMAT_R8G8B8A8_SRGB; break;
+        default: break;
+        }
+        if (twin != VK_FORMAT_UNDEFINED && IsFormatSupported(twin, wanted_usage, format_type)) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1) < 8) {
+                LOG_INFO(Render_Vulkan, "[Kledd] Format {} -> byte-identical twin {} (usage {})",
+                         wanted_format, twin, wanted_usage);
+            }
+            return twin;
+        }
     }
     // The wanted format is not supported by hardware, search for alternatives
     const VkFormat* alternatives = GetFormatAlternatives(wanted_format);

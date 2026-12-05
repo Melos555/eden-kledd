@@ -415,6 +415,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_STORAGE_FORMAT_FIX,
+                    titleId = R.string.kledd_storage_format_fix,
+                    descriptionId = R.string.kledd_storage_format_fix_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,
