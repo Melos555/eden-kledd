@@ -15,6 +15,10 @@
 #include <fmt/ranges.h>
 
 #include "common/logging.h"
+#include "common/fs/file.h"
+#include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
+#include "core/frontend/framebuffer_layout.h"
 #include <ranges>
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -213,6 +217,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     }
 
     RenderScreenshot(framebuffers);
+    KleddFrameDump(framebuffers);
     Frame* frame = present_manager.GetRenderFrame();
 
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -294,6 +299,75 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     // Copy backing image data to the capture buffer
     dst_buffer.Invalidate();
     return dst_buffer;
+}
+
+// [Kledd] Probe: renders the game's frame through the capture blit into an offscreen BGRA8
+// image (no swapchain involved), downloads it and writes a BMP into the log folder. Comparing
+// the BMP with what the screen shows splits "game drawing broken" from "output step broken".
+void RendererVulkan::KleddFrameDump(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    if (!Settings::values.kledd_frame_dump.GetValue() || framebuffers.empty()) {
+        return;
+    }
+    ++kledd_dump_frame_counter;
+    const u64 n = kledd_dump_frame_counter;
+    if (n != 300 && n != 600 && n != 1200) {
+        return;
+    }
+    try {
+        constexpr u32 width = 1280;
+        constexpr u32 height = 720;
+        const auto layout = Layout::DefaultFrameLayout(width, height);
+        const auto dst_buffer = RenderToBuffer(framebuffers, layout, VK_FORMAT_B8G8R8A8_UNORM,
+                                               static_cast<VkDeviceSize>(width) * height * 4);
+        const auto pixels = dst_buffer.Mapped();
+        const auto& fb = framebuffers.front();
+        LOG_INFO(Render_Vulkan,
+                 "[Kledd] frame dump at frame {}: guest framebuffer {}x{} stride {} format {} "
+                 "crop {},{}-{},{}",
+                 n, fb.width, fb.height, fb.stride, static_cast<u32>(fb.pixel_format),
+                 fb.crop_rect.left, fb.crop_rect.top, fb.crop_rect.right, fb.crop_rect.bottom);
+        // BMP: 54-byte header, bottom-up rows, BGRA 32-bit
+        const u32 image_size = width * height * 4;
+        std::vector<u8> bmp(54 + image_size);
+        const auto put32 = [&bmp](size_t at, u32 v) {
+            for (int i = 0; i < 4; ++i) bmp[at + i] = static_cast<u8>(v >> (8 * i));
+        };
+        const auto put16 = [&bmp](size_t at, u16 v) {
+            bmp[at] = static_cast<u8>(v);
+            bmp[at + 1] = static_cast<u8>(v >> 8);
+        };
+        bmp[0] = 'B';
+        bmp[1] = 'M';
+        put32(2, static_cast<u32>(bmp.size()));
+        put32(10, 54);
+        put32(14, 40);
+        put32(18, width);
+        put32(22, height);
+        put16(26, 1);
+        put16(28, 32);
+        put32(34, image_size);
+        for (u32 y = 0; y < height; ++y) {
+            const size_t src = static_cast<size_t>(height - 1 - y) * width * 4;
+            if (src + width * 4 > pixels.size()) {
+                break;
+            }
+            std::memcpy(bmp.data() + 54 + static_cast<size_t>(y) * width * 4, pixels.data() + src,
+                        width * 4);
+        }
+        const auto path = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir) /
+                          fmt::format("kledd_frame_{}.bmp", n);
+        Common::FS::IOFile file{path, Common::FS::FileAccessMode::Write,
+                                Common::FS::FileType::BinaryFile};
+        if (file.IsOpen() && file.WriteSpan(std::span<const u8>{bmp}) == bmp.size()) {
+            LOG_INFO(Render_Vulkan, "[Kledd] frame dump written: {}",
+                     Common::FS::PathToUTF8String(path));
+        } else {
+            LOG_WARNING(Render_Vulkan, "[Kledd] frame dump: could not write {}",
+                        Common::FS::PathToUTF8String(path));
+        }
+    } catch (const std::exception& e) {
+        LOG_WARNING(Render_Vulkan, "[Kledd] frame dump failed: {}", e.what());
+    }
 }
 
 void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {

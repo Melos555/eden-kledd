@@ -739,6 +739,16 @@ struct Values {
     SwitchableSetting<bool> kledd_storage_format_fix{linkage, true, "kledd_storage_format_fix",
                                                      Category::RendererHacks};
 
+    // [Kledd] Probe: save the finished game frame (offscreen, before the screen/swapchain) as
+    // log/kledd_frame_*.bmp after ~5, 10 and 20 s of frames.
+    SwitchableSetting<bool> kledd_frame_dump{linkage,
+#ifdef __ANDROID__
+                                             true,
+#else
+                                             false,
+#endif
+                                             "kledd_frame_dump", Category::RendererHacks};
+
     SwitchableSetting<bool> emulate_bgr565{linkage, false, "emulate_bgr565",
                                             Category::RendererHacks};
 

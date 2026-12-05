@@ -1909,6 +1909,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_astc_bc7_cpu">BC7 (CPU, slow)</string>
     <string name="kledd_storage_format_fix">[Kledd] PowerVR storage format fix</string>
     <string name="kledd_storage_format_fix_description">Uses the byte-identical RGBA8 format where the GPU can\'t write ABGR8 images, and never asks for unsupported storage images. Restart the game after changing.</string>
+    <string name="kledd_frame_dump">[Kledd] Frame dump probe</string>
+    <string name="kledd_frame_dump_description">Saves the game picture (before it goes to the screen) as log/kledd_frame_300/600/1200.bmp after about 5, 10 and 20 seconds of gameplay.</string>
     <string name="kledd_gpu_bc7">[Kledd] GPU BC7 encode</string>
     <string name="kledd_gpu_bc7_description">PC only: encode BC7 on the GPU. Phone GPUs have no BC7, keep off.</string>
 </resources>

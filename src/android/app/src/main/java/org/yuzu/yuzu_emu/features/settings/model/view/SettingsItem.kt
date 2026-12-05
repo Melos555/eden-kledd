@@ -422,6 +422,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_FRAME_DUMP,
+                    titleId = R.string.kledd_frame_dump,
+                    descriptionId = R.string.kledd_frame_dump_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,
