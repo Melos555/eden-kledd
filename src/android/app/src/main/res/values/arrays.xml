@@ -722,4 +722,16 @@
         <item>3</item>
         <item>4</item>
     </integer-array>
+    <string-array name="kleddVertexPadNames">
+        <item>@string/kledd_vertex_pad_off</item>
+        <item>@string/kledd_vertex_pad_64</item>
+        <item>@string/kledd_vertex_pad_256</item>
+        <item>@string/kledd_vertex_pad_1024</item>
+    </string-array>
+    <integer-array name="kleddVertexPadValues">
+        <item>0</item>
+        <item>64</item>
+        <item>256</item>
+        <item>1024</item>
+    </integer-array>
 </resources>

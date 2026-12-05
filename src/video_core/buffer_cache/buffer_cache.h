@@ -7,6 +7,9 @@
 #pragma once
 
 #include <algorithm>
+#include "common/logging.h"
+#include "common/settings.h"
+#include <atomic>
 #include <memory>
 #include <numeric>
 
@@ -1376,6 +1379,26 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
     const std::optional<DAddr> device_addr = gpu_memory->GpuToCpuAddress(gpu_addr_begin);
     const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin);
     u32 size = address_size; // TODO: Analyze stride and number of vertices
+    // [Kledd] test: pad past the limit register (clamped to mapped memory below)
+    const u32 kledd_pad = Settings::values.kledd_vertex_pad.GetValue();
+    if (kledd_pad != 0 && size != 0 && array.enable != 0) {
+        const u32 padded = size + kledd_pad;
+        const u32 continuous =
+            static_cast<u32>(gpu_memory->MaxContinuousRange(gpu_addr_begin, padded));
+        if (continuous > size) {
+            size = (std::min)(padded, continuous);
+        }
+    }
+    {
+        static std::atomic<int> kledd_logged{0};
+        if (array.enable != 0 && address_size != 0 && kledd_logged.fetch_add(1) < 24) {
+            LOG_INFO(HW_GPU,
+                     "[Kledd] vertex stream {}: limit size {} bytes, stride {}, bound size {}, "
+                     "size % stride = {}",
+                     index, address_size, array.stride.Value(), size,
+                     array.stride != 0 ? address_size % array.stride : 0);
+        }
+    }
     if (array.enable == 0 || size == 0 || !device_addr) {
         channel_state->vertex_buffers[index] = NULL_BINDING;
         UpdateVertexBufferSlot(index, NULL_BINDING);

@@ -400,6 +400,15 @@ abstract class SettingsItem(
             )
             put(
                 SingleChoiceSetting(
+                    IntSetting.KLEDD_VERTEX_PAD,
+                    titleId = R.string.kledd_vertex_pad,
+                    descriptionId = R.string.kledd_vertex_pad_description,
+                    choicesId = R.array.kleddVertexPadNames,
+                    valuesId = R.array.kleddVertexPadValues
+                )
+            )
+            put(
+                SingleChoiceSetting(
                     IntSetting.KLEDD_ASTC_RECOMPRESSION,
                     titleId = R.string.kledd_astc_recompression,
                     descriptionId = R.string.kledd_astc_recompression_description,

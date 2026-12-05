@@ -19,6 +19,7 @@ enum class IntSetting(override val key: String) : AbstractIntSetting {
     RENDERER_ASTC_DECODE_METHOD("accelerate_astc"),
     KLEDD_ASTC_RECOMPRESSION("astc_recompression"),
     KLEDD_ASYNC_UNSWIZZLE_MODE("async_unswizzle_mode"),
+    KLEDD_VERTEX_PAD("kledd_vertex_pad"),
     RENDERER_ACCURACY("gpu_accuracy"),
     RENDERER_RESOLUTION("resolution_setup"),
     RENDERER_FRAME_GEN_MULTIPLIER("frame_gen_multiplier"),

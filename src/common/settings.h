@@ -760,6 +760,17 @@ struct Values {
                                                    "kledd_no_uint8_indices",
                                                    Category::RendererHacks};
 
+    // [Kledd] Test: read/upload this many extra bytes past each vertex buffer's limit, in case
+    // the last vertex's data gets cut off (broken 4th quad corner). 0 = off.
+    SwitchableSetting<u32, true> kledd_vertex_pad{linkage,
+#ifdef __ANDROID__
+                                                  256,
+#else
+                                                  0,
+#endif
+                                                  0, 4096, "kledd_vertex_pad",
+                                                  Category::RendererHacks};
+
     SwitchableSetting<bool> emulate_bgr565{linkage, false, "emulate_bgr565",
                                             Category::RendererHacks};
 

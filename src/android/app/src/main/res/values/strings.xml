@@ -1913,6 +1913,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_frame_dump_description">Saves the game picture (before it goes to the screen) as log/kledd_frame_300/600/1200.bmp after about 5, 10 and 20 seconds of gameplay.</string>
     <string name="kledd_no_uint8_indices">[Kledd] No 8-bit indices (quad test)</string>
     <string name="kledd_no_uint8_indices_description">Builds rectangles (quads) with 16-bit index lists instead of 8-bit ones. Test for the broken second triangle on PowerVR. Restart the game after changing.</string>
+    <string name="kledd_vertex_pad">[Kledd] Vertex data padding (quad test)</string>
+    <string name="kledd_vertex_pad_description">Copies extra bytes past the end of each vertex buffer, in case the last corner of a rectangle gets cut off. Off = normal Eden. Restart the game after changing.</string>
+    <string name="kledd_vertex_pad_off">Off</string>
+    <string name="kledd_vertex_pad_64">64 bytes</string>
+    <string name="kledd_vertex_pad_256">256 bytes</string>
+    <string name="kledd_vertex_pad_1024">1024 bytes</string>
     <string name="kledd_gpu_bc7">[Kledd] GPU BC7 encode</string>
     <string name="kledd_gpu_bc7_description">PC only: encode BC7 on the GPU. Phone GPUs have no BC7, keep off.</string>
 </resources>
