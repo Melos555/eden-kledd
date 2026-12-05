@@ -622,7 +622,9 @@ FN_MAX_LIMIT_LIST
 
     /// Returns true if the device supports VK_EXT_index_type_uint8.
     bool IsExtIndexTypeUint8Supported() const {
-        return extensions.index_type_uint8;
+        // [Kledd] test switch: pretend 8-bit indices are unsupported
+        return extensions.index_type_uint8 &&
+               !Settings::values.kledd_no_uint8_indices.GetValue();
     }
 
     /// Returns true if the device supports VK_EXT_sampler_filter_minmax.

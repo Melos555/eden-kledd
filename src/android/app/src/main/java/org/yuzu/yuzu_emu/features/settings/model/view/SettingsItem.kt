@@ -429,6 +429,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_NO_UINT8_INDICES,
+                    titleId = R.string.kledd_no_uint8_indices,
+                    descriptionId = R.string.kledd_no_uint8_indices_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,

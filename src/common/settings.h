@@ -749,6 +749,17 @@ struct Values {
 #endif
                                              "kledd_frame_dump", Category::RendererHacks};
 
+    // [Kledd] PowerVR test: don't use 8-bit index buffers (VK_EXT_index_type_uint8). Quads get
+    // 16-bit index lists, games' 8-bit indices get converted. Restart the game after changing.
+    SwitchableSetting<bool> kledd_no_uint8_indices{linkage,
+#ifdef __ANDROID__
+                                                   true,
+#else
+                                                   false,
+#endif
+                                                   "kledd_no_uint8_indices",
+                                                   Category::RendererHacks};
+
     SwitchableSetting<bool> emulate_bgr565{linkage, false, "emulate_bgr565",
                                             Category::RendererHacks};
 

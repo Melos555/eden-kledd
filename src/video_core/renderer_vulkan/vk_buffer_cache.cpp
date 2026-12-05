@@ -10,6 +10,7 @@
 #include <span>
 #include <vector>
 
+#include "common/logging.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 
@@ -174,6 +175,8 @@ public:
 
         num_indices = num_indices_;
         index_type = IndexTypeFromNumElements(device, num_indices);
+        LOG_INFO(Render_Vulkan, "[Kledd] quad index list rebuilt: {} indices, index type {}",
+                 num_indices, static_cast<int>(index_type));
 
         const u32 num_quads = GetQuadsNum(num_indices);
         const u32 num_triangle_indices = num_quads * 6;
