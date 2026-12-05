@@ -1893,4 +1893,20 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="add_folders">Add Folder</string>
     <string name="percent">%1$d%%</string>
 
+    <!-- [Kledd] Android switches -->
+    <string name="kledd_header">Kledd (test switches)</string>
+    <string name="kledd_async_unswizzle">[Kledd] Async unswizzle</string>
+    <string name="kledd_async_unswizzle_description">How Switch-layout textures get unpacked in the background. GPU is a PC lab feature. Restart the game after changing.</string>
+    <string name="kledd_async_unswizzle_off">Off</string>
+    <string name="kledd_async_unswizzle_gpu">GPU</string>
+    <string name="kledd_async_unswizzle_cpu">CPU</string>
+    <string name="kledd_astc_recompression">[Kledd] ASTC recompression</string>
+    <string name="kledd_astc_recompression_description">Only used on GPUs without native ASTC. Phone GPUs: Uncompressed. Restart the game after changing.</string>
+    <string name="kledd_astc_uncompressed">Uncompressed</string>
+    <string name="kledd_astc_bc1">BC1</string>
+    <string name="kledd_astc_bc3">BC3</string>
+    <string name="kledd_astc_bc7">BC7 (GPU)</string>
+    <string name="kledd_astc_bc7_cpu">BC7 (CPU, slow)</string>
+    <string name="kledd_gpu_bc7">[Kledd] GPU BC7 encode</string>
+    <string name="kledd_gpu_bc7_description">PC only: encode BC7 on the GPU. Phone GPUs have no BC7, keep off.</string>
 </resources>

@@ -696,4 +696,30 @@
         <item>3</item>
         <item>4</item>
     </integer-array>
+    <!-- [Kledd] order must match settings_enums.h: AsyncUnswizzleMode Off, Gpu, Cpu -->
+    <string-array name="kleddAsyncUnswizzleNames">
+        <item>@string/kledd_async_unswizzle_off</item>
+        <item>@string/kledd_async_unswizzle_gpu</item>
+        <item>@string/kledd_async_unswizzle_cpu</item>
+    </string-array>
+    <integer-array name="kleddAsyncUnswizzleValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
+    <!-- [Kledd] AstcRecompression Uncompressed, Bc1, Bc3, Bc7, Bc7Cpu -->
+    <string-array name="kleddAstcRecompressionNames">
+        <item>@string/kledd_astc_uncompressed</item>
+        <item>@string/kledd_astc_bc1</item>
+        <item>@string/kledd_astc_bc3</item>
+        <item>@string/kledd_astc_bc7</item>
+        <item>@string/kledd_astc_bc7_cpu</item>
+    </string-array>
+    <integer-array name="kleddAstcRecompressionValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>4</item>
+    </integer-array>
 </resources>

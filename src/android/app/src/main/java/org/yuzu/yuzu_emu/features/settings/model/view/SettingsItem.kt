@@ -388,6 +388,32 @@ abstract class SettingsItem(
                     valuesId = R.array.rendererNvdecValues
                 )
             )
+            // [Kledd] switches for the Kledd texture lab settings (core names, not upstream's)
+            put(
+                SingleChoiceSetting(
+                    IntSetting.KLEDD_ASYNC_UNSWIZZLE_MODE,
+                    titleId = R.string.kledd_async_unswizzle,
+                    descriptionId = R.string.kledd_async_unswizzle_description,
+                    choicesId = R.array.kleddAsyncUnswizzleNames,
+                    valuesId = R.array.kleddAsyncUnswizzleValues
+                )
+            )
+            put(
+                SingleChoiceSetting(
+                    IntSetting.KLEDD_ASTC_RECOMPRESSION,
+                    titleId = R.string.kledd_astc_recompression,
+                    descriptionId = R.string.kledd_astc_recompression_description,
+                    choicesId = R.array.kleddAstcRecompressionNames,
+                    valuesId = R.array.kleddAstcRecompressionValues
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_GPU_BC7,
+                    titleId = R.string.kledd_gpu_bc7,
+                    descriptionId = R.string.kledd_gpu_bc7_description
+                )
+            )
             put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,

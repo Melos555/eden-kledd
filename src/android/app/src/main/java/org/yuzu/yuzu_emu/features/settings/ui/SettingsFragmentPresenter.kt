@@ -558,6 +558,11 @@ class SettingsFragmentPresenter(
             add(BooleanSetting.NCE_INVALIDATION_GPU_READBACK.key)
             add(BooleanSetting.FIX_BLOOM_EFFECTS.key)
             add(BooleanSetting.EMULATE_BGR565.key)
+
+            add(HeaderSetting(R.string.kledd_header))
+            add(IntSetting.KLEDD_ASYNC_UNSWIZZLE_MODE.key)
+            add(IntSetting.KLEDD_ASTC_RECOMPRESSION.key)
+            add(BooleanSetting.KLEDD_GPU_BC7.key)
             add(BooleanSetting.RENDERER_ASYNCHRONOUS_SHADERS.key)
             add(IntSetting.ANDROID_PIPELINE_WORKERS.key)
             add(BooleanSetting.RENDERER_ASYNCHRONOUS_GPU_EMULATION.key)
