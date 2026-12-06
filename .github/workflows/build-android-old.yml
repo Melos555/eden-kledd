@@ -1,0 +1,124 @@
+name: Build old official Eden + Kledd fixes (Android)
+
+# Downloads an official Eden source release (default v0.0.4-rc3), applies Kledd's
+# Android fixes (.ci/kledd/patch_old.py) and builds an arm64 APK "Eden ... Old SF"
+# (package suffix .oldsf). Also uploads the old video_core + Android JNI sources so they
+# can be diffed against our snapshot.
+on:
+  push:
+    branches:
+      - 'kledd-old*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Eden release tag
+        default: v0.0.4-rc3
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      EDEN_TAG: ${{ inputs.tag || 'v0.0.4-rc3' }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download official Eden source
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zstd ninja-build glslang-tools
+          gh api "repos/eden-emulator/Releases/releases/tags/${EDEN_TAG}" --jq '.assets[] | "\(.name) \(.browser_download_url)"' | tee assets.txt
+          url=$(grep -iE 'source.*\.tar\.(zst|xz|gz)' assets.txt | head -1 | awk '{print $2}')
+          if [ -z "$url" ]; then echo "::error::no source archive in ${EDEN_TAG}"; exit 1; fi
+          echo "source: $url"
+          curl -fL -o src.tar "$url"
+          mkdir -p old
+          case "$url" in
+            *.zst) tar --zstd -xf src.tar -C old ;;
+            *.xz) tar -xJf src.tar -C old ;;
+            *) tar -xzf src.tar -C old ;;
+          esac
+          top=$(find old -maxdepth 2 -name CMakeLists.txt -printf '%h\n' | head -1)
+          echo "EDEN_SRC=$GITHUB_WORKSPACE/$top" >> "$GITHUB_ENV"
+          echo "top dir: $top"; ls "$top"
+
+      - name: Upload old renderer sources (for diffing)
+        uses: actions/upload-artifact@v4
+        with:
+          name: old-sources-${{ env.EDEN_TAG }}
+          path: |
+            ${{ env.EDEN_SRC }}/src/video_core
+            ${{ env.EDEN_SRC }}/src/android/app/src/main/jni
+            ${{ env.EDEN_SRC }}/src/android/app/build.gradle.kts
+            ${{ env.EDEN_SRC }}/src/android/app/src/main/AndroidManifest.xml
+
+      - name: Apply Kledd fixes
+        run: python3 .ci/kledd/patch_old.py "$EDEN_SRC" | tee patch.log
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install the NDK and CMake the old source asks for
+        run: |
+          g="$EDEN_SRC/src/android/app/build.gradle.kts"
+          ndk=$(grep -oP 'ndkVersion\s*=\s*"\K[^"]+' "$g" || echo 28.2.13676358)
+          cm=$(grep -oP 'version\s*=\s*"\K3\.[0-9.]+' "$g" | head -1 || true)
+          echo "ndk=$ndk cmake=${cm:-default}"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          pkgs=("ndk;$ndk")
+          [ -n "$cm" ] && pkgs+=("cmake;$cm")
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "${pkgs[@]}" > /dev/null
+
+      - name: Build APK
+        env:
+          GIT_TAG_NAME: ${{ env.EDEN_TAG }}-kledd-oldsf
+        run: |
+          git config --global --add safe.directory '*'
+          cd "$EDEN_SRC/src/android"
+          chmod +x ./gradlew
+          task=assembleMainlineRelease
+          ./gradlew tasks --all 2>/dev/null | grep -q '^assembleMainlineRelease' || task=assembleRelease
+          echo "task: $task"
+          set +e
+          ./gradlew "$task" -Dorg.gradle.workers.max=$(nproc) \
+            -PYUZU_ANDROID_ARGS="-DENABLE_UPDATE_CHECKER=OFF" > "$GITHUB_WORKSPACE/build.log" 2>&1
+          code=$?
+          if [ $code -ne 0 ]; then
+            msg=$(grep -E -B2 -A4 'error:|FAILED|What went wrong' "$GITHUB_WORKSPACE/build.log" | head -40)
+            [ -z "$msg" ] && msg=$(tail -40 "$GITHUB_WORKSPACE/build.log")
+            msg=${msg//'%'/'%25'}; msg=${msg//$'\n'/'%0A'}
+            echo "::error title=Build failed::$msg"
+            exit $code
+          fi
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          find "$EDEN_SRC/src/android/app/build/outputs/apk" -name '*.apk' -exec cp {} out/ \;
+          ls -la out
+          for f in out/*.apk; do mv "$f" "out/eden-${EDEN_TAG}-kledd-oldsf-${GITHUB_RUN_NUMBER}.apk"; break; done
+          test -n "$(ls out/*.apk 2>/dev/null)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "#${{ github.run_number }} [${{ env.EDEN_TAG }} + Kledd fixes] apk"
+          path: out/*.apk
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: old-build-log-${{ github.run_number }}
+          path: |
+            build.log
+            patch.log

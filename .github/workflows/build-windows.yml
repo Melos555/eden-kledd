@@ -4,6 +4,7 @@ on:
   push:
     branches-ignore:
       - 'kledd-android*'
+      - 'kledd-old*'
   workflow_dispatch:
 
 jobs:
