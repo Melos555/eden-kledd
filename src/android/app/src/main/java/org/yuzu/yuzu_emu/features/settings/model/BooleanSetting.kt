@@ -44,6 +44,7 @@ enum class BooleanSetting(override val key: String) : AbstractBooleanSetting {
     KLEDD_STORAGE_FORMAT_FIX("kledd_storage_format_fix"),
     KLEDD_FRAME_DUMP("kledd_frame_dump"),
     KLEDD_NO_UINT8_INDICES("kledd_no_uint8_indices"),
+    KLEDD_QUAD_FRESH_INDICES("kledd_quad_fresh_indices"),
     PICTURE_IN_PICTURE("picture_in_picture"),
     USE_CUSTOM_RTC("custom_rtc_enabled"),
     BLACK_BACKGROUNDS("black_backgrounds"),

@@ -70,6 +70,14 @@ android {
         versionName = getGitVersion()
         versionCode = autoVersion
 
+        // [Kledd] Test-result upload key, injected by CI from the KLEDD_UPLOAD_TOKEN secret.
+        buildConfigField(
+            "String",
+            "KLEDD_UPLOAD_TOKEN",
+            "\"" + (System.getenv("KLEDD_UPLOAD_TOKEN") ?: "") + "\""
+        )
+        buildConfigField("String", "KLEDD_UPLOAD_REPO", "\"Melos555/kledd-testlogs\"")
+
         externalNativeBuild {
             cmake {
                 val extraCMakeArgs =

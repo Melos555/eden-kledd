@@ -445,6 +445,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_QUAD_FRESH_INDICES,
+                    titleId = R.string.kledd_quad_fresh_indices,
+                    descriptionId = R.string.kledd_quad_fresh_indices_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,

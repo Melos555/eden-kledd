@@ -39,7 +39,9 @@ jobs:
       - name: Build APK
         env:
           GIT_TAG_NAME: kledd-${{ github.run_number }}
+          KLEDD_UPLOAD_TOKEN: ${{ secrets.KLEDD_UPLOAD_TOKEN }}
         run: |
+          if [ -n "$KLEDD_UPLOAD_TOKEN" ]; then echo "Kledd upload key: present"; else echo "::warning::Kledd upload key missing (KLEDD_UPLOAD_TOKEN secret)"; fi
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           cd src/android
           chmod +x ./gradlew

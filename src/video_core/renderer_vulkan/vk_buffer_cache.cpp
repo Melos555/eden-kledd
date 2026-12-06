@@ -6,11 +6,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <span>
 #include <vector>
 
 #include "common/logging.h"
+#include "common/settings.h"
 #include "video_core/buffer_cache/buffer_cache_base.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 
@@ -206,6 +208,8 @@ public:
             return staging_pool.Request(size_bytes, MemoryUsage::Upload);
         }();
 
+        LOG_INFO(Render_Vulkan, "[Kledd] quad index list memory: host visible {}, {} bytes",
+                 host_visible, size_bytes);
         u8* staging_data = host_visible ? buffer.Mapped().data() : staging.mapped_span.data();
         const size_t quad_size = bytes_per_index * 6;
 
@@ -619,6 +623,48 @@ void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 fir
         return;
     }
 
+    static std::atomic<u32> kledd_quad_log_count{0};
+    const bool kledd_log = kledd_quad_log_count.fetch_add(1) < 24;
+    if (topology == PrimitiveTopology::Quads &&
+        Settings::values.kledd_quad_fresh_indices.GetValue()) {
+        // [Kledd] Fresh 32-bit index list per draw, written to the upload stream buffer.
+        const u32 num_quads = count / 4;
+        if (num_quads == 0) {
+            ReserveNullBuffer();
+            scheduler.Record([this](vk::CommandBuffer cmdbuf) {
+                cmdbuf.BindIndexBuffer(*null_buffer, 0, VK_INDEX_TYPE_UINT32);
+            });
+            return;
+        }
+        const size_t num_bytes = static_cast<size_t>(num_quads) * 6 * sizeof(u32);
+        const StagingBufferRef ref = staging_pool.Request(num_bytes + 4, MemoryUsage::Upload);
+        const size_t pad = (4 - (ref.offset % 4)) % 4;
+        u8* dst = ref.mapped_span.data() + pad;
+        for (u32 quad = 0; quad < num_quads; ++quad) {
+            const std::array<u32, 6> indices{
+                first + quad * 4 + 0, first + quad * 4 + 1, first + quad * 4 + 2,
+                first + quad * 4 + 0, first + quad * 4 + 2, first + quad * 4 + 3,
+            };
+            std::memcpy(dst + quad * sizeof(indices), indices.data(), sizeof(indices));
+        }
+        const VkDeviceSize vk_offset = ref.offset + pad;
+        if (kledd_log) {
+            LOG_INFO(Render_Vulkan,
+                     "[Kledd] quad draw (fresh indices): first {}, count {}, offset {}, "
+                     "indices {} {} {} {} {} {}",
+                     first, count, vk_offset, first, first + 1, first + 2, first, first + 2,
+                     first + 3);
+        }
+        scheduler.Record([buffer = ref.buffer, vk_offset](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindIndexBuffer(buffer, vk_offset, VK_INDEX_TYPE_UINT32);
+        });
+        return;
+    }
+    if (kledd_log) {
+        LOG_INFO(Render_Vulkan, "[Kledd] quad draw (shared list): first {}, count {}", first,
+                 count);
+    }
+
     if (topology == PrimitiveTopology::Quads) {
         quad_array_index_buffer->UpdateBuffer(first + count);
         quad_array_index_buffer->BindBuffer(first);
@@ -629,6 +675,14 @@ void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 fir
 }
 
 void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride) {
+    static std::atomic<u32> kledd_vb_log_count{0};
+    if (kledd_vb_log_count.fetch_add(1) < 32) {
+        LOG_INFO(Render_Vulkan,
+                 "[Kledd] bind vertex buffer {}: null {}, offset {} (offset % 16 = {}), size {}, "
+                 "stride {}, dynamic stride {}",
+                 index, buffer == VK_NULL_HANDLE, offset, offset % 16, size, stride,
+                 device.IsExtExtendedDynamicStateSupported());
+    }
     if (index >= device.GetMaxVertexInputBindings()) {
         return;
     }
@@ -652,6 +706,16 @@ void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset
 }
 
 void BufferCacheRuntime::BindVertexBuffers(VideoCommon::HostBindings<Buffer>& bindings) {
+    static std::atomic<u32> kledd_vbs_log_count{0};
+    if (kledd_vbs_log_count.fetch_add(1) < 16) {
+        for (u32 i = 0; i < bindings.buffers.size() && i < 4; ++i) {
+            LOG_INFO(Render_Vulkan,
+                     "[Kledd] bind vertex buffers {}: offset {} (offset % 16 = {}), size {}, "
+                     "stride {}",
+                     bindings.min_index + i, bindings.offsets[i], bindings.offsets[i] % 16,
+                     bindings.sizes[i], bindings.strides[i]);
+        }
+    }
     boost::container::static_vector<VkBuffer, VideoCommon::NUM_VERTEX_BUFFERS> buffer_handles(bindings.buffers.size());
     for (u32 i = 0; i < bindings.buffers.size(); ++i) {
         auto handle = bindings.buffers[i]->Handle();

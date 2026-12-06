@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -723,6 +724,26 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         }
     }
     ASSERT(vertex_attributes.size() <= device.GetMaxVertexInputAttributes());
+    {
+        // [Kledd] probe: log the vertex input state of the first pipelines.
+        static std::atomic<u32> kledd_pipe_log_count{0};
+        if (kledd_pipe_log_count.fetch_add(1) < 24) {
+            LOG_INFO(Render_Vulkan,
+                     "[Kledd] pipeline vertex input: dynamic vertex input {}, extended dynamic "
+                     "state {}, topology {}, {} attributes",
+                     key.state.dynamic_vertex_input != 0, key.state.extended_dynamic_state != 0,
+                     static_cast<u32>(key.state.topology.Value()), vertex_attributes.size());
+            for (const auto& attr : vertex_attributes) {
+                const u32 stride = attr.binding < vertex_bindings.size()
+                                       ? vertex_bindings[attr.binding].stride
+                                       : 0xFFFFFFFF;
+                LOG_INFO(Render_Vulkan,
+                         "[Kledd]   location {}: binding {} (stride {}), VkFormat {}, offset {}",
+                         attr.location, attr.binding, stride, static_cast<int>(attr.format),
+                         attr.offset);
+            }
+        }
+    }
 
     VkPipelineVertexInputStateCreateInfo vertex_input_ci{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,

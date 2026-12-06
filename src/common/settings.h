@@ -764,12 +764,23 @@ struct Values {
     // the last vertex's data gets cut off (broken 4th quad corner). 0 = off.
     SwitchableSetting<u32, true> kledd_vertex_pad{linkage,
 #ifdef __ANDROID__
-                                                  256,
+                                                  0,
 #else
                                                   0,
 #endif
                                                   0, 4096, "kledd_vertex_pad",
                                                   Category::RendererHacks};
+
+    // [Kledd] PowerVR test: build a fresh 32-bit quad index list per draw in the upload stream
+    // buffer instead of using the shared quad index buffer (QuadArrayIndexBuffer).
+    SwitchableSetting<bool> kledd_quad_fresh_indices{linkage,
+#ifdef __ANDROID__
+                                                     true,
+#else
+                                                     false,
+#endif
+                                                     "kledd_quad_fresh_indices",
+                                                     Category::RendererHacks};
 
     SwitchableSetting<bool> emulate_bgr565{linkage, false, "emulate_bgr565",
                                             Category::RendererHacks};

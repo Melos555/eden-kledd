@@ -1913,6 +1913,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_frame_dump_description">Saves the game picture (before it goes to the screen) as log/kledd_frame_300/600/1200.bmp after about 5, 10 and 20 seconds of gameplay.</string>
     <string name="kledd_no_uint8_indices">[Kledd] No 8-bit indices (quad test)</string>
     <string name="kledd_no_uint8_indices_description">Builds rectangles (quads) with 16-bit index lists instead of 8-bit ones. Test for the broken second triangle on PowerVR. Restart the game after changing.</string>
+    <string name="kledd_quad_fresh_indices">[Kledd] Fresh quad indices (quad test)</string>
+    <string name="kledd_quad_fresh_indices_description">Writes a new 32-bit index list for every rectangle draw instead of reusing the shared one. Test for the broken second triangle on PowerVR. Restart the game after changing.</string>
+    <string name="kledd_upload_test_results">Upload test results (Kledd)</string>
+    <string name="kledd_upload_test_results_description">Sends the latest Eden log and frame dumps to the Kledd test log repo, so nobody has to pass files around</string>
     <string name="kledd_vertex_pad">[Kledd] Vertex data padding (quad test)</string>
     <string name="kledd_vertex_pad_description">Copies extra bytes past the end of each vertex buffer, in case the last corner of a rectangle gets cut off. Off = normal Eden. Restart the game after changing.</string>
     <string name="kledd_vertex_pad_off">Off</string>
