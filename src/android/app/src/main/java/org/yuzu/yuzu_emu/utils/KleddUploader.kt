@@ -28,6 +28,8 @@ import org.yuzu.yuzu_emu.BuildConfig
  */
 object KleddUploader {
     private const val MAX_FILE_BYTES = 40L * 1024 * 1024
+    private const val MAX_SHADER_BYTES = 512L * 1024
+    private const val MAX_SHADERS = 60
 
     @Volatile
     private var running = false
@@ -94,6 +96,14 @@ object KleddUploader {
                 }
             }
         }
+
+        // Translated SPIR-V shaders (gpu_log_shader_dumps), newest first, capped.
+        val dumpDir = File(DirectoryInitialization.userDirectory + "/dump")
+        dumpDir.walkTopDown()
+            .filter { it.isFile && it.name.endsWith(".spv") && it.length() in 1..MAX_SHADER_BYTES }
+            .sortedByDescending { it.lastModified() }
+            .take(MAX_SHADERS)
+            .forEach { uploads.add("shaders/${it.name}" to it.readBytes()) }
 
         var ok = 0
         val failures = mutableListOf<String>()

@@ -1100,7 +1100,14 @@ struct Values {
     Setting<GpuLogLevel> gpu_log_level{linkage, GpuLogLevel::Off, "gpu_log_level",
                                        Category::Debugging};
     Setting<bool> gpu_log_vulkan_calls{linkage, true, "gpu_log_vulkan_calls", Category::Debugging};
-    Setting<bool> gpu_log_shader_dumps{linkage, false, "gpu_log_shader_dumps", Category::Debugging};
+    // [Kledd] Android test builds dump translated SPIR-V shaders (dump/*.spv) for the uploader.
+    Setting<bool> gpu_log_shader_dumps{linkage,
+#ifdef __ANDROID__
+                                       true,
+#else
+                                       false,
+#endif
+                                       "gpu_log_shader_dumps", Category::Debugging};
     Setting<bool> gpu_log_memory_tracking{linkage, true, "gpu_log_memory_tracking",
                                            Category::Debugging};
     Setting<bool> gpu_log_driver_debug{linkage, true, "gpu_log_driver_debug", Category::Debugging};

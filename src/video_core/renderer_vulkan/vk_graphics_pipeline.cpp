@@ -727,12 +727,14 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
     {
         // [Kledd] probe: log the vertex input state of the first pipelines.
         static std::atomic<u32> kledd_pipe_log_count{0};
-        if (kledd_pipe_log_count.fetch_add(1) < 24) {
+        if (kledd_pipe_log_count.fetch_add(1) < 64) {
             LOG_INFO(Render_Vulkan,
                      "[Kledd] pipeline vertex input: dynamic vertex input {}, extended dynamic "
-                     "state {}, topology {}, {} attributes",
+                     "state {}, topology {}, {} attributes, shaders VA {:016x} VB {:016x} "
+                     "FS {:016x}",
                      key.state.dynamic_vertex_input != 0, key.state.extended_dynamic_state != 0,
-                     static_cast<u32>(key.state.topology.Value()), vertex_attributes.size());
+                     static_cast<u32>(key.state.topology.Value()), vertex_attributes.size(),
+                     key.unique_hashes[0], key.unique_hashes[1], key.unique_hashes[5]);
             for (const auto& attr : vertex_attributes) {
                 const u32 stride = attr.binding < vertex_bindings.size()
                                        ? vertex_bindings[attr.binding].stride
