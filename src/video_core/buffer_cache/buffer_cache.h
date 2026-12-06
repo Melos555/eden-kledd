@@ -7,6 +7,9 @@
 #pragma once
 
 #include <algorithm>
+#include <vector>
+#include <string>
+#include <cstring>
 #include "common/logging.h"
 #include "common/settings.h"
 #include <atomic>
@@ -1397,6 +1400,43 @@ void BufferCache<P>::UpdateVertexBuffer(u32 index) {
                      "size % stride = {}",
                      index, address_size, array.stride.Value(), size,
                      array.stride != 0 ? address_size % array.stride : 0);
+        }
+    }
+    // [Kledd] probe: dump the raw vertex data and the attribute layout of the first few
+    // small (sprite-sized) vertex streams, to see whether the 4th vertex is right in memory.
+    {
+        static std::atomic<int> kledd_dumped{0};
+        const u32 stride = array.stride.Value();
+        if (array.enable != 0 && stride != 0 && address_size != 0 && address_size <= 512 &&
+            kledd_dumped.fetch_add(1) < 12) {
+            for (u32 a = 0; a < Maxwell::NumVertexAttributes; ++a) {
+                const auto& attr = maxwell3d->regs.vertex_attrib_format[a];
+                if (attr.constant != 0 || attr.buffer != index || attr.hex == 0) {
+                    continue;
+                }
+                LOG_INFO(HW_GPU,
+                         "[Kledd] vdump stream {} attr {}: offset {}, size 0x{:x}, type {}, "
+                         "bgra {}",
+                         index, a, attr.offset.Value(), static_cast<u32>(attr.size.Value()),
+                         static_cast<u32>(attr.type.Value()), attr.bgra.Value());
+            }
+            std::vector<u8> bytes(address_size);
+            gpu_memory->ReadBlockUnsafe(gpu_addr_begin, bytes.data(), bytes.size());
+            const u32 words = stride / 4;
+            for (u32 v = 0; v * stride + stride <= address_size && v < 8; ++v) {
+                std::string floats;
+                std::string hex;
+                for (u32 w = 0; w < words; ++w) {
+                    u32 word;
+                    std::memcpy(&word, bytes.data() + v * stride + w * 4, 4);
+                    float f;
+                    std::memcpy(&f, &word, 4);
+                    floats += fmt::format("{:.4g} ", f);
+                    hex += fmt::format("{:08x} ", word);
+                }
+                LOG_INFO(HW_GPU, "[Kledd] vdump stream {} v{}: f[ {}] h[ {}]", index, v, floats,
+                         hex);
+            }
         }
     }
     if (array.enable == 0 || size == 0 || !device_addr) {
