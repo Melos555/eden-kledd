@@ -734,4 +734,14 @@
         <item>256</item>
         <item>1024</item>
     </integer-array>
+    <string-array name="kleddVertexStreamNames">
+        <item>@string/kledd_vertex_stream_off</item>
+        <item>@string/kledd_vertex_stream_aligned</item>
+        <item>@string/kledd_vertex_stream_shifted</item>
+    </string-array>
+    <integer-array name="kleddVertexStreamValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
 </resources>

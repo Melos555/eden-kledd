@@ -409,6 +409,15 @@ abstract class SettingsItem(
             )
             put(
                 SingleChoiceSetting(
+                    IntSetting.KLEDD_VERTEX_STREAM,
+                    titleId = R.string.kledd_vertex_stream,
+                    descriptionId = R.string.kledd_vertex_stream_description,
+                    choicesId = R.array.kleddVertexStreamNames,
+                    valuesId = R.array.kleddVertexStreamValues
+                )
+            )
+            put(
+                SingleChoiceSetting(
                     IntSetting.KLEDD_ASTC_RECOMPRESSION,
                     titleId = R.string.kledd_astc_recompression,
                     descriptionId = R.string.kledd_astc_recompression_description,

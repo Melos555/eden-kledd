@@ -87,7 +87,7 @@ object KleddUploader {
             when {
                 name.startsWith("eden_log") -> uploads.add(name to file.readBytes())
                 name.startsWith("kledd_frame_") && name.endsWith(".bmp") -> {
-                    val png = toPng(file)
+                    val png = try { toPng(file) } catch (e: Throwable) { null }
                     if (png != null) {
                         uploads.add(name.removeSuffix(".bmp") + ".png" to png)
                     } else {
@@ -108,7 +108,11 @@ object KleddUploader {
         var ok = 0
         val failures = mutableListOf<String>()
         for ((name, bytes) in uploads) {
-            val error = putFile("$folder/$name", bytes)
+            var error = tryPut("$folder/$name", bytes)
+            if (error != null) {
+                Thread.sleep(2000)
+                error = tryPut("$folder/$name", bytes)
+            }
             if (error == null) ok++ else failures.add("$name ($error)")
         }
         return if (failures.isEmpty()) {
@@ -124,6 +128,12 @@ object KleddUploader {
         val compressed = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
         bitmap.recycle()
         return if (compressed) out.toByteArray() else null
+    }
+
+    private fun tryPut(path: String, bytes: ByteArray): String? = try {
+        putFile(path, bytes)
+    } catch (e: Exception) {
+        "${e.javaClass.simpleName}: ${e.message}"
     }
 
     /** Returns null on success, or a short error. */

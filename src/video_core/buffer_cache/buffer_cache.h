@@ -902,6 +902,40 @@ void BufferCache<P>::BindHostVertexBuffers() {
             runtime.BindVertexBuffers(host_bindings);
         }
     }
+
+    if constexpr (!IS_OPENGL) {
+        // [Kledd] PowerVR test: rebind small vertex buffers to a fresh per-draw copy in the
+        // stream buffer (overrides the binding made above, every draw).
+        const u32 kledd_vertex_stream = Settings::values.kledd_vertex_stream.GetValue();
+        if (kledd_vertex_stream != 0) {
+            for (u32 index = 0; index < NUM_VERTEX_BUFFERS; ++index) {
+                const Binding& binding = use_optimized_vertex_buffers
+                                             ? VertexBufferSlot(index)
+                                             : channel_state->vertex_buffers[index];
+                if (binding.buffer_id == NULL_BUFFER_ID || binding.size == 0 ||
+                    binding.size > static_cast<u32>(64_KiB) ||
+                    memory_tracker.IsRegionGpuModified(binding.device_addr, binding.size)) {
+                    continue;
+                }
+                const u32 stride = maxwell3d->regs.vertex_streams[index].stride;
+                const u32 shift = kledd_vertex_stream == 2 ? 4u : 0u;
+                auto ref = runtime.UploadStagingBuffer(binding.size + 64 + shift);
+                const u64 aligned = Common::AlignUp(static_cast<u64>(ref.offset), 64) + shift;
+                const u64 pad = aligned - static_cast<u64>(ref.offset);
+                device_memory.ReadBlockUnsafe(binding.device_addr, ref.mapped_span.data() + pad,
+                                              binding.size);
+                runtime.BindVertexBuffer(index, ref.buffer, static_cast<u32>(aligned),
+                                         binding.size, stride);
+                static std::atomic<u32> kledd_vs_log_count{0};
+                if (kledd_vs_log_count.fetch_add(1) < 24) {
+                    LOG_INFO(HW_GPU,
+                             "[Kledd] fresh vertex buffer {}: {} bytes, stride {}, stream offset "
+                             "{} (offset % 64 = {})",
+                             index, binding.size, stride, aligned, aligned % 64);
+                }
+            }
+        }
+    }
 }
 
 template <class P>

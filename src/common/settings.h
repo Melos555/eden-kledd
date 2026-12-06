@@ -771,6 +771,19 @@ struct Values {
                                                   0, 4096, "kledd_vertex_pad",
                                                   Category::RendererHacks};
 
+    // [Kledd] PowerVR test: give each draw a fresh copy of its small vertex buffers (<= 64 KiB) in
+    // the stream buffer. 0 = off (normal Eden), 1 = fresh copy starting on a 64-byte boundary,
+    // 2 = fresh copy starting 4 bytes past a 64-byte boundary (so a stride-20 quad's 4th corner
+    // no longer straddles a 64-byte line).
+    SwitchableSetting<u32, true> kledd_vertex_stream{linkage,
+#ifdef __ANDROID__
+                                                     2,
+#else
+                                                     0,
+#endif
+                                                     0, 2, "kledd_vertex_stream",
+                                                     Category::RendererHacks};
+
     // [Kledd] PowerVR test: uniform buffers up to 64 KiB always go through the stream buffer
     // (a fresh copy per draw) instead of the shared cached buffer updated between draws.
     SwitchableSetting<bool> kledd_ubo_always_stream{linkage,
