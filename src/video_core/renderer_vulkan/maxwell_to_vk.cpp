@@ -315,7 +315,13 @@ FormatInfo SurfaceFormat(const Device& device, FormatType format_type, bool with
         }
         break;
     }
-    return {device.GetSupportedFormat(tuple.format, usage, format_type), attachable, storage};
+    const VkFormat chosen = device.GetSupportedFormat(tuple.format, usage, format_type);
+    // [Kledd storage format fix] never create storage images in a format the GPU can't store to
+    if (storage && format_type == FormatType::Optimal &&
+        !device.IsFormatSupported(chosen, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, format_type)) {
+        return {chosen, attachable, false};
+    }
+    return {chosen, attachable, storage};
 }
 
 VkShaderStageFlagBits ShaderStage(Shader::Stage stage) {

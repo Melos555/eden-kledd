@@ -140,8 +140,8 @@ android {
                 manifestPlaceholders += mapOf("appNameSuffix" to " Nightly")
             } else {
                 // [Kledd] own package + name, so Eden Kledd installs next to regular Eden
-                applicationIdSuffix = ".upstream"
-                manifestPlaceholders += mapOf("appNameSuffix" to " Upstream")
+                applicationIdSuffix = ".upstreamsf"
+                manifestPlaceholders += mapOf("appNameSuffix" to " Upstream SF")
             }
 
             isMinifyEnabled = true
