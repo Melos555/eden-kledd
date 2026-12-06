@@ -954,9 +954,25 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
             return alignment > 1 && (offset % alignment) != 0;
         }
     }();
+    // [Kledd] PowerVR test: always give each draw its own fresh copy of small/medium uniform
+    // buffers (stream path) instead of updating a shared cached buffer between draws.
+    const u32 skip_cache_size = Settings::values.kledd_ubo_always_stream.GetValue()
+                                    ? static_cast<u32>(64_KiB)
+                                    : channel_state->uniform_buffer_skip_cache_size;
     const bool use_fast_buffer = needs_alignment_stream
-        || (has_host_buffer && size <= channel_state->uniform_buffer_skip_cache_size
+        || (has_host_buffer && size <= skip_cache_size
             && !memory_tracker.IsRegionGpuModified(device_addr, size));
+    {
+        static std::atomic<u32> kledd_ubo_log_count{0};
+        if (kledd_ubo_log_count.fetch_add(1) < 48) {
+            LOG_INFO(HW_GPU,
+                     "[Kledd] uniform buffer stage {} index {}: size {}, path {}, skip size {}, "
+                     "gpu modified {}",
+                     stage, index, size, use_fast_buffer ? "stream (fresh)" : "cached (shared)",
+                     skip_cache_size,
+                     has_host_buffer && memory_tracker.IsRegionGpuModified(device_addr, size));
+        }
+    }
     if (use_fast_buffer) {
         if constexpr (IS_OPENGL) {
             if (runtime.HasFastBufferSubData()) {

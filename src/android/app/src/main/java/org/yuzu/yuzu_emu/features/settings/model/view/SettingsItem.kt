@@ -452,6 +452,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_UBO_ALWAYS_STREAM,
+                    titleId = R.string.kledd_ubo_always_stream,
+                    descriptionId = R.string.kledd_ubo_always_stream_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,

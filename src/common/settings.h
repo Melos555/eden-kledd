@@ -771,6 +771,17 @@ struct Values {
                                                   0, 4096, "kledd_vertex_pad",
                                                   Category::RendererHacks};
 
+    // [Kledd] PowerVR test: uniform buffers up to 64 KiB always go through the stream buffer
+    // (a fresh copy per draw) instead of the shared cached buffer updated between draws.
+    SwitchableSetting<bool> kledd_ubo_always_stream{linkage,
+#ifdef __ANDROID__
+                                                    true,
+#else
+                                                    false,
+#endif
+                                                    "kledd_ubo_always_stream",
+                                                    Category::RendererHacks};
+
     // [Kledd] PowerVR test: build a fresh 32-bit quad index list per draw in the upload stream
     // buffer instead of using the shared quad index buffer (QuadArrayIndexBuffer).
     SwitchableSetting<bool> kledd_quad_fresh_indices{linkage,
