@@ -267,6 +267,18 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
         const u32 num_instances{instance_count};
         const DrawParams draw_params{MakeDrawParams(draw_state, num_instances, is_indexed)};
 
+        // [Kledd] PowerVR test: draw small indexed/quad draws as a plain vertex list.
+        if (num_instances == 1 && Settings::values.kledd_deindex.GetValue()) {
+            const u32 expanded = buffer_cache.KleddDeindexDraw(is_indexed);
+            if (expanded != 0) {
+                const u32 base_instance = draw_params.base_instance;
+                scheduler.Record([expanded, base_instance](vk::CommandBuffer cmdbuf) {
+                    cmdbuf.Draw(expanded, 1, 0, base_instance);
+                });
+                return;
+            }
+        }
+
         scheduler.Record([draw_params](vk::CommandBuffer cmdbuf) {
             if (draw_params.is_indexed) {
                 cmdbuf.DrawIndexed(draw_params.num_vertices, draw_params.num_instances,

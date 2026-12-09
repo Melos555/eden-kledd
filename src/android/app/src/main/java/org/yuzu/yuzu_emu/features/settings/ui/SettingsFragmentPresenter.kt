@@ -567,6 +567,7 @@ class SettingsFragmentPresenter(
             add(IntSetting.KLEDD_VERTEX_PAD.key)
             add(BooleanSetting.KLEDD_NO_UINT8_INDICES.key)
             add(BooleanSetting.KLEDD_QUAD_FRESH_INDICES.key)
+            add(BooleanSetting.KLEDD_DEINDEX.key)
             add(BooleanSetting.KLEDD_UBO_ALWAYS_STREAM.key)
             add(BooleanSetting.KLEDD_FRAME_DUMP.key)
             add(BooleanSetting.KLEDD_GPU_BC7.key)

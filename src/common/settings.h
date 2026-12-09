@@ -771,6 +771,16 @@ struct Values {
                                                   0, 4096, "kledd_vertex_pad",
                                                   Category::RendererHacks};
 
+    // [Kledd] PowerVR test: draw small triangle-list/quad draws (<= 4096 vertices, one instance)
+    // as a plain vertex list without an index buffer, so the GPU never reuses a corner.
+    SwitchableSetting<bool> kledd_deindex{linkage,
+#ifdef __ANDROID__
+                                          true,
+#else
+                                          false,
+#endif
+                                          "kledd_deindex", Category::RendererHacks};
+
     // [Kledd] PowerVR test: give each draw a fresh copy of its small vertex buffers (<= 64 KiB) in
     // the stream buffer. 0 = off (normal Eden), 1 = fresh copy starting on a 64-byte boundary,
     // 2 = fresh copy starting 4 bytes past a 64-byte boundary (so a stride-20 quad's 4th corner

@@ -255,6 +255,11 @@ public:
 
     void BindHostGeometryBuffers(bool is_indexed);
 
+    /// [Kledd] PowerVR test: expand a small indexed/quad draw into a plain vertex list in the
+    /// stream buffer and rebind the vertex buffers. Returns the vertex count to draw with a
+    /// non-indexed vkCmdDraw, or 0 if this draw isn't handled.
+    u32 KleddDeindexDraw(bool is_indexed);
+
     void BindHostStageBuffers(size_t stage);
 
     void BindHostComputeBuffers();

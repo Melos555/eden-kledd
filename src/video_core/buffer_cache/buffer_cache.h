@@ -939,6 +939,137 @@ void BufferCache<P>::BindHostVertexBuffers() {
 }
 
 template <class P>
+u32 BufferCache<P>::KleddDeindexDraw(bool is_indexed) {
+    if constexpr (IS_OPENGL) {
+        return 0;
+    } else {
+        constexpr u32 MAX_EXPANDED = 4096;
+        const auto& draw_state = maxwell3d->draw_manager.draw_state;
+        const auto& regs = maxwell3d->regs;
+        const bool quads = draw_state.topology == Maxwell::PrimitiveTopology::Quads;
+        const bool triangles = draw_state.topology == Maxwell::PrimitiveTopology::Triangles;
+        if (!quads && !(triangles && is_indexed)) {
+            return 0;
+        }
+        if (is_indexed && regs.primitive_restart.enabled != 0) {
+            return 0;
+        }
+        const u32 src_count =
+            is_indexed ? draw_state.index_buffer.count : draw_state.vertex_buffer.count;
+        const u32 out_count = quads ? (src_count / 4) * 6 : src_count;
+        if (out_count == 0 || out_count > MAX_EXPANDED) {
+            return 0;
+        }
+
+        // Source vertex ids, one per source index.
+        std::vector<u32> ids(src_count);
+        if (is_indexed) {
+            const size_t index_size = draw_state.index_buffer.FormatSizeInBytes();
+            std::vector<u8> raw(static_cast<size_t>(src_count) * index_size);
+            if (!draw_state.inline_index_draw_indexes.empty()) {
+                const size_t start = static_cast<size_t>(draw_state.index_buffer.first) * index_size;
+                if (start + raw.size() > draw_state.inline_index_draw_indexes.size()) {
+                    return 0;
+                }
+                std::memcpy(raw.data(), draw_state.inline_index_draw_indexes.data() + start,
+                            raw.size());
+            } else {
+                gpu_memory->ReadBlockUnsafe(draw_state.index_buffer.IndexStart(), raw.data(),
+                                            raw.size());
+            }
+            for (u32 i = 0; i < src_count; ++i) {
+                u32 value = 0;
+                std::memcpy(&value, raw.data() + i * index_size, index_size);
+                ids[i] = value + draw_state.base_index;
+            }
+        } else {
+            for (u32 i = 0; i < src_count; ++i) {
+                ids[i] = draw_state.vertex_buffer.first + i;
+            }
+        }
+
+        // Expanded list: quads become {0,1,2,0,2,3} per quad.
+        std::vector<u32> list(out_count);
+        if (quads) {
+            static constexpr std::array<u32, 6> QUAD{0, 1, 2, 0, 2, 3};
+            for (u32 q = 0; q < src_count / 4; ++q) {
+                for (u32 k = 0; k < 6; ++k) {
+                    list[q * 6 + k] = ids[q * 4 + QUAD[k]];
+                }
+            }
+        } else {
+            list = ids;
+        }
+
+        // Check every enabled vertex stream first, so nothing is rebound if we bail out.
+        struct Stream {
+            u32 index;
+            u32 stride;
+            Binding binding;
+        };
+        std::vector<Stream> streams;
+        for (u32 index = 0; index < NUM_VERTEX_BUFFERS; ++index) {
+            const Binding& binding = channel_state->vertex_buffers[index];
+            if (binding.buffer_id == NULL_BUFFER_ID || binding.size == 0) {
+                continue;
+            }
+            if (regs.vertex_stream_instances.IsInstancingEnabled(index)) {
+                return 0;
+            }
+            const u32 stride = regs.vertex_streams[index].stride;
+            if (stride == 0 || binding.size > static_cast<u32>(64_KiB) ||
+                memory_tracker.IsRegionGpuModified(binding.device_addr, binding.size)) {
+                return 0;
+            }
+            streams.push_back(Stream{index, stride, binding});
+        }
+        if (streams.empty()) {
+            return 0;
+        }
+
+        std::vector<u8> src;
+        for (const Stream& stream : streams) {
+            src.resize(stream.binding.size);
+            device_memory.ReadBlockUnsafe(stream.binding.device_addr, src.data(), src.size());
+            const size_t out_bytes = static_cast<size_t>(out_count) * stream.stride;
+            auto ref = runtime.UploadStagingBuffer(out_bytes + 64);
+            const u64 aligned = Common::AlignUp(static_cast<u64>(ref.offset), 64);
+            u8* const dst = ref.mapped_span.data() + (aligned - ref.offset);
+            for (u32 i = 0; i < out_count; ++i) {
+                const u64 src_offset = static_cast<u64>(list[i]) * stream.stride;
+                u8* const out = dst + static_cast<size_t>(i) * stream.stride;
+                if (src_offset >= src.size()) {
+                    std::memset(out, 0, stream.stride);
+                    continue;
+                }
+                const size_t avail =
+                    (std::min)(static_cast<size_t>(stream.stride), src.size() - src_offset);
+                std::memcpy(out, src.data() + src_offset, avail);
+                if (avail < stream.stride) {
+                    std::memset(out + avail, 0, stream.stride - avail);
+                }
+            }
+            runtime.BindVertexBuffer(stream.index, ref.buffer, static_cast<u32>(aligned),
+                                     static_cast<u32>(out_bytes), stream.stride);
+            // Make the next normal draw rebind the real buffer for this slot.
+            maxwell3d->dirty.flags[Dirty::VertexBuffer0 + stream.index] = true;
+        }
+
+        static std::atomic<u32> kledd_deindex_log_count{0};
+        if (kledd_deindex_log_count.fetch_add(1) < 24) {
+            LOG_INFO(HW_GPU,
+                     "[Kledd] de-indexed draw: topology {}, indexed {}, {} -> {} vertices, {} "
+                     "streams, first ids {} {} {} {} {} {}",
+                     static_cast<u32>(draw_state.topology), is_indexed, src_count, out_count,
+                     streams.size(), list[0], out_count > 1 ? list[1] : 0,
+                     out_count > 2 ? list[2] : 0, out_count > 3 ? list[3] : 0,
+                     out_count > 4 ? list[4] : 0, out_count > 5 ? list[5] : 0);
+        }
+        return out_count;
+    }
+}
+
+template <class P>
 void BufferCache<P>::BindHostDrawIndirectBuffers() {
     const auto bind_buffer = [this](const Binding& binding) {
         Buffer& buffer = slot_buffers[binding.buffer_id];

@@ -468,6 +468,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_DEINDEX,
+                    titleId = R.string.kledd_deindex,
+                    descriptionId = R.string.kledd_deindex_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,
