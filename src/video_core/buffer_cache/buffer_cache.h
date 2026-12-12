@@ -1001,6 +1001,18 @@ u32 BufferCache<P>::KleddDeindexDraw(bool is_indexed) {
             list = ids;
         }
 
+        // [Kledd] Last-vertex test: append a zero-area triangle made of the first vertex, so the
+        // draw's real last corner is no longer the last vertex the GPU processes.
+        const u32 pad_mode = Settings::values.kledd_deindex_pad.GetValue();
+        if (pad_mode != 0) {
+            const u32 extra = pad_mode == 1 ? 3u : 6u;
+            for (u32 k = 0; k < extra; ++k) {
+                list.push_back(list[0]);
+            }
+        }
+        const u32 real_count = out_count;
+        const u32 draw_count = static_cast<u32>(list.size());
+
         // Check every enabled vertex stream first, so nothing is rebound if we bail out.
         struct Stream {
             u32 index;
@@ -1031,11 +1043,11 @@ u32 BufferCache<P>::KleddDeindexDraw(bool is_indexed) {
         for (const Stream& stream : streams) {
             src.resize(stream.binding.size);
             device_memory.ReadBlockUnsafe(stream.binding.device_addr, src.data(), src.size());
-            const size_t out_bytes = static_cast<size_t>(out_count) * stream.stride;
+            const size_t out_bytes = static_cast<size_t>(draw_count) * stream.stride;
             auto ref = runtime.UploadStagingBuffer(out_bytes + 64);
             const u64 aligned = Common::AlignUp(static_cast<u64>(ref.offset), 64);
             u8* const dst = ref.mapped_span.data() + (aligned - ref.offset);
-            for (u32 i = 0; i < out_count; ++i) {
+            for (u32 i = 0; i < draw_count; ++i) {
                 const u64 src_offset = static_cast<u64>(list[i]) * stream.stride;
                 u8* const out = dst + static_cast<size_t>(i) * stream.stride;
                 if (src_offset >= src.size()) {
@@ -1058,14 +1070,15 @@ u32 BufferCache<P>::KleddDeindexDraw(bool is_indexed) {
         static std::atomic<u32> kledd_deindex_log_count{0};
         if (kledd_deindex_log_count.fetch_add(1) < 24) {
             LOG_INFO(HW_GPU,
-                     "[Kledd] de-indexed draw: topology {}, indexed {}, {} -> {} vertices, {} "
-                     "streams, first ids {} {} {} {} {} {}",
-                     static_cast<u32>(draw_state.topology), is_indexed, src_count, out_count,
+                     "[Kledd] de-indexed draw: topology {}, indexed {}, {} -> {} vertices (+{} pad), "
+                     "{} streams, first ids {} {} {} {} {} {}",
+                     static_cast<u32>(draw_state.topology), is_indexed, src_count, real_count,
+                     draw_count - real_count,
                      streams.size(), list[0], out_count > 1 ? list[1] : 0,
                      out_count > 2 ? list[2] : 0, out_count > 3 ? list[3] : 0,
                      out_count > 4 ? list[4] : 0, out_count > 5 ? list[5] : 0);
         }
-        return out_count;
+        return draw_count;
     }
 }
 

@@ -744,4 +744,14 @@
         <item>1</item>
         <item>2</item>
     </integer-array>
+    <string-array name="kleddDeindexPadNames">
+        <item>@string/kledd_deindex_pad_off</item>
+        <item>@string/kledd_deindex_pad_one</item>
+        <item>@string/kledd_deindex_pad_two</item>
+    </string-array>
+    <integer-array name="kleddDeindexPadValues">
+        <item>0</item>
+        <item>1</item>
+        <item>2</item>
+    </integer-array>
 </resources>

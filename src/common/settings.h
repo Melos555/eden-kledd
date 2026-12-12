@@ -781,6 +781,17 @@ struct Values {
 #endif
                                           "kledd_deindex", Category::RendererHacks};
 
+    // [Kledd] PowerVR last-vertex test (needs kledd_deindex): 0 = off, 1 = append one zero-area
+    // triangle (3 vertices), 2 = append two (6 vertices) after each de-indexed draw.
+    SwitchableSetting<u32, true> kledd_deindex_pad{linkage,
+#ifdef __ANDROID__
+                                                   1,
+#else
+                                                   0,
+#endif
+                                                   0, 2, "kledd_deindex_pad",
+                                                   Category::RendererHacks};
+
     // [Kledd] PowerVR test: give each draw a fresh copy of its small vertex buffers (<= 64 KiB) in
     // the stream buffer. 0 = off (normal Eden), 1 = fresh copy starting on a 64-byte boundary,
     // 2 = fresh copy starting 4 bytes past a 64-byte boundary (so a stride-20 quad's 4th corner
