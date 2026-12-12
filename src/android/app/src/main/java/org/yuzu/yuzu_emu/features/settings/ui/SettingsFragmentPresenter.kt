@@ -567,6 +567,7 @@ class SettingsFragmentPresenter(
             add(IntSetting.KLEDD_VERTEX_PAD.key)
             add(BooleanSetting.KLEDD_NO_UINT8_INDICES.key)
             add(BooleanSetting.KLEDD_QUAD_FRESH_INDICES.key)
+            add(BooleanSetting.KLEDD_NO_ROBUST_BUFFER.key)
             add(BooleanSetting.KLEDD_SHADER_YFLIP.key)
             add(BooleanSetting.KLEDD_DEINDEX.key)
             add(IntSetting.KLEDD_DEINDEX_PAD.key)

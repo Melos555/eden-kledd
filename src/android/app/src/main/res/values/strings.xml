@@ -1929,6 +1929,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_deindex_pad_off">Off</string>
     <string name="kledd_deindex_pad_one">One extra triangle</string>
     <string name="kledd_deindex_pad_two">Two extra triangles</string>
+    <string name="kledd_no_robust_buffer">[Kledd] No robust buffer access (Kenji test)</string>
+    <string name="kledd_no_robust_buffer_description">Starts Vulkan without robust buffer access, the way Kenji-NX does on non-NVIDIA GPUs. Test for the broken second triangle on PowerVR. Restart Eden after changing.</string>
     <string name="kledd_shader_yflip">[Kledd] Flip in shader instead of viewport</string>
     <string name="kledd_shader_yflip_description">Keeps every viewport the right way up and flips the picture inside the vertex shader instead of handing the GPU an upside-down viewport. Test for the broken second triangle on PowerVR. Restart the game after changing.</string>
     <string name="kledd_upload_test_results">Upload test results (Kledd)</string>

@@ -491,6 +491,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_NO_ROBUST_BUFFER,
+                    titleId = R.string.kledd_no_robust_buffer,
+                    descriptionId = R.string.kledd_no_robust_buffer_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,

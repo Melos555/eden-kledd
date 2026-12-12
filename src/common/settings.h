@@ -781,11 +781,22 @@ struct Values {
 #endif
                                           "kledd_deindex", Category::RendererHacks};
 
+    // [Kledd] PowerVR test: create the Vulkan device without robustBufferAccess (Kenji-NX/Ryujinx
+    // only enables it on NVIDIA).
+    SwitchableSetting<bool> kledd_no_robust_buffer{linkage,
+#ifdef __ANDROID__
+                                                   true,
+#else
+                                                   false,
+#endif
+                                                   "kledd_no_robust_buffer",
+                                                   Category::RendererHacks};
+
     // [Kledd] PowerVR test: never hand Vulkan a negative-height (flipped) viewport; flip Y in the
     // last vertex-stage shader instead.
     SwitchableSetting<bool> kledd_shader_yflip{linkage,
 #ifdef __ANDROID__
-                                               true,
+                                               false,
 #else
                                                false,
 #endif

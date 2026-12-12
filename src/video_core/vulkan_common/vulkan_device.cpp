@@ -1443,6 +1443,13 @@ void Device::RemoveUnsuitableExtensions() {
                                        features.extended_dynamic_state3,
                                        VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
 
+    // [Kledd] PowerVR test: Kenji-NX (Ryujinx) only enables robustBufferAccess on NVIDIA.
+    if (Settings::values.kledd_no_robust_buffer.GetValue() &&
+        features.features.robustBufferAccess == VK_TRUE) {
+        features.features.robustBufferAccess = VK_FALSE;
+        LOG_INFO(Render_Vulkan, "[Kledd] robustBufferAccess disabled (test switch)");
+    }
+
     // VK_EXT_robustness2
     features.robustness2.robustBufferAccess2 = VK_FALSE;
     features.robustness2.robustImageAccess2 = VK_FALSE;

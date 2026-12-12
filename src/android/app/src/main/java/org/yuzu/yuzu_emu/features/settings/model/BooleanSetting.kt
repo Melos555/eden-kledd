@@ -48,6 +48,7 @@ enum class BooleanSetting(override val key: String) : AbstractBooleanSetting {
     KLEDD_UBO_ALWAYS_STREAM("kledd_ubo_always_stream"),
     KLEDD_DEINDEX("kledd_deindex"),
     KLEDD_SHADER_YFLIP("kledd_shader_yflip"),
+    KLEDD_NO_ROBUST_BUFFER("kledd_no_robust_buffer"),
     PICTURE_IN_PICTURE("picture_in_picture"),
     USE_CUSTOM_RTC("custom_rtc_enabled"),
     BLACK_BACKGROUNDS("black_backgrounds"),
