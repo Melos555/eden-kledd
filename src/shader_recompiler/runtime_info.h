@@ -104,6 +104,7 @@ struct RuntimeInfo {
     bool y_negate{};
     /// [Kledd] Negate gl_Position.y in this (last pre-rasterization) stage
     bool kledd_flip_y{};
+    bool kledd_whole_outputs{};
     /// Use storage buffers instead of global pointers on GLASM
     bool glasm_use_storage_buffers{};
 

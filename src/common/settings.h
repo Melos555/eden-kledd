@@ -775,7 +775,7 @@ struct Values {
     // as a plain vertex list without an index buffer, so the GPU never reuses a corner.
     SwitchableSetting<bool> kledd_deindex{linkage,
 #ifdef __ANDROID__
-                                          true,
+                                          false,
 #else
                                           false,
 #endif
@@ -785,7 +785,7 @@ struct Values {
     // only enables it on NVIDIA).
     SwitchableSetting<bool> kledd_no_robust_buffer{linkage,
 #ifdef __ANDROID__
-                                                   true,
+                                                   false,
 #else
                                                    false,
 #endif
@@ -802,11 +802,26 @@ struct Values {
 #endif
                                                "kledd_shader_yflip", Category::RendererHacks};
 
+    // [Kledd] PowerVR test: end the render pass after every draw, so the tiler finishes each
+    // draw on its own (slow; diagnostic only).
+    SwitchableSetting<bool> kledd_draw_own_pass{linkage, false, "kledd_draw_own_pass",
+                                                Category::RendererHacks};
+
+    // [Kledd] PowerVR test: vertex shaders write position/varyings into private copies and store
+    // each whole vector to the real outputs once at the end.
+    SwitchableSetting<bool> kledd_whole_outputs{linkage, false, "kledd_whole_outputs",
+                                                Category::RendererHacks};
+
+    // [Kledd] PowerVR test: no SPV_KHR_float_controls execution modes in shaders (Kenji-NX emits
+    // none).
+    SwitchableSetting<bool> kledd_no_float_controls{linkage, false, "kledd_no_float_controls",
+                                                    Category::RendererHacks};
+
     // [Kledd] PowerVR last-vertex test (needs kledd_deindex): 0 = off, 1 = append one zero-area
     // triangle (3 vertices), 2 = append two (6 vertices) after each de-indexed draw.
     SwitchableSetting<u32, true> kledd_deindex_pad{linkage,
 #ifdef __ANDROID__
-                                                   1,
+                                                   0,
 #else
                                                    0,
 #endif
@@ -819,7 +834,7 @@ struct Values {
     // no longer straddles a 64-byte line).
     SwitchableSetting<u32, true> kledd_vertex_stream{linkage,
 #ifdef __ANDROID__
-                                                     2,
+                                                     0,
 #else
                                                      0,
 #endif
@@ -830,7 +845,7 @@ struct Values {
     // (a fresh copy per draw) instead of the shared cached buffer updated between draws.
     SwitchableSetting<bool> kledd_ubo_always_stream{linkage,
 #ifdef __ANDROID__
-                                                    true,
+                                                    false,
 #else
                                                     false,
 #endif

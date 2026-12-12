@@ -1929,6 +1929,17 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_deindex_pad_off">Off</string>
     <string name="kledd_deindex_pad_one">One extra triangle</string>
     <string name="kledd_deindex_pad_two">Two extra triangles</string>
+    <string name="kledd_switchboard_header">Kledd test switchboard (one at a time)</string>
+    <string name="kledd_switchboard_status">Switchboard status</string>
+    <string name="kledd_switchboard_baseline">No switch (plain run)</string>
+    <string name="kledd_switchboard_reset">Reset tested marks</string>
+    <string name="kledd_switchboard_reset_description">Clears the green marks so a new round of tests starts fresh.</string>
+    <string name="kledd_draw_own_pass">[Kledd] Every draw in its own render pass</string>
+    <string name="kledd_draw_own_pass_description">Ends the render pass after every draw so the tile GPU finishes each draw on its own. Slow, for testing only.</string>
+    <string name="kledd_whole_outputs">[Kledd] Vertex outputs written whole</string>
+    <string name="kledd_whole_outputs_description">Vertex shaders build position and varyings in private copies and write each whole vector once at the end, instead of piece by piece.</string>
+    <string name="kledd_no_float_controls">[Kledd] No float controls in shaders</string>
+    <string name="kledd_no_float_controls_description">Leaves out the SPV_KHR_float_controls modes (Kenji-NX uses none). Shaders recompile.</string>
     <string name="kledd_no_robust_buffer">[Kledd] No robust buffer access (Kenji test)</string>
     <string name="kledd_no_robust_buffer_description">Starts Vulkan without robust buffer access, the way Kenji-NX does on non-NVIDIA GPUs. Test for the broken second triangle on PowerVR. Restart Eden after changing.</string>
     <string name="kledd_shader_yflip">[Kledd] Flip in shader instead of viewport</string>

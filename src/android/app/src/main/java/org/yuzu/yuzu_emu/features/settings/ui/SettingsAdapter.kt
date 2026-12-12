@@ -3,6 +3,7 @@
 
 package org.yuzu.yuzu_emu.features.settings.ui
 
+import org.yuzu.yuzu_emu.utils.KleddTestSwitches
 import android.content.Context
 import android.icu.util.Calendar
 import android.icu.util.TimeZone
@@ -156,6 +157,11 @@ class SettingsAdapter(
 
     fun onBooleanClick(item: SwitchSetting, checked: Boolean, position: Int) {
         item.setChecked(checked)
+        // [Kledd] Test switchboard: only one test switch on at a time.
+        if (checked && KleddTestSwitches.isInGroup(item.setting.key)) {
+            KleddTestSwitches.onSwitchedOn(item.setting.key)
+            settingsViewModel.setReloadListAndNotifyDataset(true)
+        }
         notifyItemChanged(position)
         settingsViewModel.setShouldReloadSettingsList(true)
     }

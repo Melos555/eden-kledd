@@ -120,6 +120,9 @@ object KleddUploader {
             appendLine("device: ${Build.MANUFACTURER} ${Build.MODEL} (${Build.DEVICE})")
             appendLine("android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             appendLine("soc: ${if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else "?"}")
+            appendLine("test switch on now: ${KleddTestSwitches.activeKey()}")
+            appendLine("last game started with: ${KleddTestSwitches.lastRun()}")
+            appendLine("tested so far: ${KleddTestSwitches.tested().sorted().joinToString()}")
             appendLine("files in log folder:")
             logDir.listFiles()?.sortedBy { it.name }?.forEach {
                 appendLine("  ${it.name}  ${it.length()} bytes  modified ${Date(it.lastModified())}")

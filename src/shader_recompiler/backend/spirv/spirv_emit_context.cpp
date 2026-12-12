@@ -155,6 +155,20 @@ Id DefineOutput(EmitContext& ctx, Id type, std::optional<u32> invocations,
     return DefineVariable(ctx, type, builtin, spv::StorageClass::Output, initializer);
 }
 
+// [Kledd] Whole-vector output test: hand back a private copy of `real` when enabled.
+Id KleddShadowOutput(EmitContext& ctx, Id real, Id type) {
+    if (!ctx.kledd_shadow_outputs) {
+        return real;
+    }
+    const Id pointer{ctx.TypePointer(spv::StorageClass::Private, type)};
+    const Id id{ctx.AddGlobalVariable(pointer, spv::StorageClass::Private)};
+    if (ctx.profile.supported_spirv >= 0x00010400) {
+        ctx.interfaces.push_back(id);
+    }
+    ctx.kledd_shadows.push_back({id, real, type});
+    return id;
+}
+
 void DefineGenericOutput(EmitContext& ctx, size_t index, std::optional<u32> invocations) {
     static constexpr std::string_view swizzle{"xyzw"};
     const size_t base_attr_index{static_cast<size_t>(IR::Attribute::Generic0X) + index * 4};
@@ -189,7 +203,7 @@ void DefineGenericOutput(EmitContext& ctx, size_t index, std::optional<u32> invo
             ctx.Name(id, fmt::format("out_attr{}", index));
         }
         const GenericElementInfo info{
-            .id = id,
+            .id = KleddShadowOutput(ctx, id, ctx.F32[num_components]),
             .first_element = element,
             .num_components = num_components,
         };
@@ -549,6 +563,10 @@ void EmitContext::DefineCommonTypes(const Info& info) {
 
     output_f32 = Name(TypePointer(spv::StorageClass::Output, F32[1]), "output_f32");
     output_u32 = Name(TypePointer(spv::StorageClass::Output, U32[1]), "output_u32");
+    kledd_shadow_outputs = runtime_info.kledd_whole_outputs && stage == Stage::VertexB;
+    kledd_out_f32 = kledd_shadow_outputs
+                        ? Name(TypePointer(spv::StorageClass::Private, F32[1]), "kledd_private_f32")
+                        : output_f32;
 
     if (info.uses_int8 && profile.support_int8) {
         AddCapability(spv::Capability::Int8);
@@ -840,7 +858,7 @@ void EmitContext::DefineAttributeMemAccess(const Info& info) {
         size_t label_index{0};
         if (info.stores.AnyComponent(IR::Attribute::PositionX)) {
             AddLabel(labels[label_index]);
-            const Id pointer{OpAccessChain(output_f32, output_position, masked_index)};
+            const Id pointer{OpAccessChain(kledd_out_f32, output_position, masked_index)};
             OpStore(pointer, store_value);
             OpReturn();
             ++label_index;
@@ -854,7 +872,7 @@ void EmitContext::DefineAttributeMemAccess(const Info& info) {
             }
             AddLabel(labels[label_index]);
             const Id generic_id{output_generics[index][0].id};
-            const Id pointer{OpAccessChain(output_f32, generic_id, masked_index)};
+            const Id pointer{OpAccessChain(kledd_out_f32, generic_id, masked_index)};
             OpStore(pointer, store_value);
             OpReturn();
             ++label_index;
@@ -1619,7 +1637,8 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
     const std::optional<u32> invocations{program.invocations};
     if (runtime_info.convert_depth_mode || runtime_info.kledd_flip_y ||
         info.stores.AnyComponent(IR::Attribute::PositionX) || stage == Stage::VertexB) {
-        output_position = DefineOutput(*this, F32[4], invocations, spv::BuiltIn::Position);
+        output_position = KleddShadowOutput(
+            *this, DefineOutput(*this, F32[4], invocations, spv::BuiltIn::Position), F32[4]);
     }
     if (info.stores[IR::Attribute::PointSize] || runtime_info.fixed_state_point_size) {
         if (stage == Stage::Fragment) {

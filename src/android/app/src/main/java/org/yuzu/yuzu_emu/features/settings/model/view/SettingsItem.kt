@@ -498,6 +498,27 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_DRAW_OWN_PASS,
+                    titleId = R.string.kledd_draw_own_pass,
+                    descriptionId = R.string.kledd_draw_own_pass_description
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_WHOLE_OUTPUTS,
+                    titleId = R.string.kledd_whole_outputs,
+                    descriptionId = R.string.kledd_whole_outputs_description
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_NO_FLOAT_CONTROLS,
+                    titleId = R.string.kledd_no_float_controls,
+                    descriptionId = R.string.kledd_no_float_controls_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,

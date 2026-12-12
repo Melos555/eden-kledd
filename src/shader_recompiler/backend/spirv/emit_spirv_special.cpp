@@ -156,6 +156,10 @@ void EmitEpilogue(EmitContext& ctx) {
         (ctx.stage == Stage::VertexB || ctx.stage == Stage::TessellationEval)) {
         KleddFlipY(ctx);
     }
+    // [Kledd] Whole-vector output test: store each private copy to its real output once.
+    for (const auto& shadow : ctx.kledd_shadows) {
+        ctx.OpStore(shadow.real, ctx.OpLoad(shadow.type, shadow.shadow));
+    }
     if (ctx.stage == Stage::Fragment) {
         AlphaTest(ctx);
     }

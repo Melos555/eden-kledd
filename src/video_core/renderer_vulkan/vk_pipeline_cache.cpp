@@ -319,6 +319,8 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
             break;
         }
         info.kledd_flip_y = last_pre_raster && key.state.kledd_flip_y != 0;
+        info.kledd_whole_outputs =
+            stage == Shader::Stage::VertexB && Settings::values.kledd_whole_outputs.GetValue();
     }
     return info;
 }
@@ -486,6 +488,18 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),
         .max_user_clip_distances = device.GetMaxUserClipDistances()
     };
+    // [Kledd] PowerVR test: emit no SPV_KHR_float_controls execution modes (Kenji-NX emits none).
+    if (Settings::values.kledd_no_float_controls.GetValue()) {
+        profile.support_float_controls = false;
+        profile.support_fp16_denorm_preserve = false;
+        profile.support_fp32_denorm_preserve = false;
+        profile.support_fp16_denorm_flush = false;
+        profile.support_fp32_denorm_flush = false;
+        profile.support_fp16_signed_zero_nan_preserve = false;
+        profile.support_fp32_signed_zero_nan_preserve = false;
+        profile.support_fp64_signed_zero_nan_preserve = false;
+        LOG_INFO(Render_Vulkan, "[Kledd] float controls disabled in shaders (test switch)");
+    }
 
     host_info = Shader::HostTranslateInfo{
         .min_ssbo_alignment = device.GetStorageBufferAlignment(),

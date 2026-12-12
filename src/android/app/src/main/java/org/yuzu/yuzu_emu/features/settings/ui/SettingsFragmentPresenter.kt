@@ -29,6 +29,7 @@ import org.yuzu.yuzu_emu.features.settings.model.StringSetting
 import org.yuzu.yuzu_emu.features.settings.model.UShortSetting
 import org.yuzu.yuzu_emu.features.settings.model.view.*
 import org.yuzu.yuzu_emu.utils.InputHandler
+import org.yuzu.yuzu_emu.utils.KleddTestSwitches
 import org.yuzu.yuzu_emu.utils.LosslessScalingHelper
 import org.yuzu.yuzu_emu.utils.NativeConfig
 import org.yuzu.yuzu_emu.utils.NativePostProcessing
@@ -559,6 +560,25 @@ class SettingsFragmentPresenter(
             add(BooleanSetting.FIX_BLOOM_EFFECTS.key)
             add(BooleanSetting.EMULATE_BGR565.key)
 
+            add(HeaderSetting(R.string.kledd_switchboard_header))
+            add(
+                RunnableSetting(
+                    titleId = R.string.kledd_switchboard_status,
+                    descriptionString = KleddTestSwitches.statusText(context),
+                    isRunnable = false
+                ) {}
+            )
+            KleddTestSwitches.group.forEach { add(it.key) }
+            add(
+                RunnableSetting(
+                    titleId = R.string.kledd_switchboard_reset,
+                    descriptionId = R.string.kledd_switchboard_reset_description,
+                    isRunnable = true
+                ) {
+                    KleddTestSwitches.clearTested()
+                    settingsViewModel.setReloadListAndNotifyDataset(true)
+                }
+            )
             add(HeaderSetting(R.string.kledd_header))
             add(IntSetting.KLEDD_ASYNC_UNSWIZZLE_MODE.key)
             add(IntSetting.KLEDD_ASTC_RECOMPRESSION.key)
@@ -567,8 +587,6 @@ class SettingsFragmentPresenter(
             add(IntSetting.KLEDD_VERTEX_PAD.key)
             add(BooleanSetting.KLEDD_NO_UINT8_INDICES.key)
             add(BooleanSetting.KLEDD_QUAD_FRESH_INDICES.key)
-            add(BooleanSetting.KLEDD_NO_ROBUST_BUFFER.key)
-            add(BooleanSetting.KLEDD_SHADER_YFLIP.key)
             add(BooleanSetting.KLEDD_DEINDEX.key)
             add(IntSetting.KLEDD_DEINDEX_PAD.key)
             add(BooleanSetting.KLEDD_UBO_ALWAYS_STREAM.key)

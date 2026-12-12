@@ -281,6 +281,9 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
                 scheduler.Record([expanded, base_instance](vk::CommandBuffer cmdbuf) {
                     cmdbuf.Draw(expanded, 1, 0, base_instance);
                 });
+                if (Settings::values.kledd_draw_own_pass.GetValue()) {
+                    scheduler.RequestOutsideRenderPassOperationContext();
+                }
                 return;
             }
         }
@@ -295,6 +298,11 @@ void RasterizerVulkan::Draw(bool is_indexed, u32 instance_count) {
                             draw_params.base_vertex, draw_params.base_instance);
             }
         });
+
+        // [Kledd] PowerVR test: give every draw its own render pass.
+        if (Settings::values.kledd_draw_own_pass.GetValue()) {
+            scheduler.RequestOutsideRenderPassOperationContext();
+        }
 
         // Log draw call
         if (GPU::Logging::IsActive() &&
