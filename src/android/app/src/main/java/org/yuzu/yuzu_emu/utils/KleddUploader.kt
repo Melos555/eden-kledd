@@ -3,6 +3,8 @@
 
 package org.yuzu.yuzu_emu.utils
 
+import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -10,6 +12,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -45,20 +50,63 @@ object KleddUploader {
             return
         }
         running = true
-        toast(appContext, "Uploading test results…")
+
+        // Progress dialog (only when we have an Activity to show it on).
+        val activity = context as? Activity
+        var dialog: AlertDialog? = null
+        var bar: ProgressBar? = null
+        var label: TextView? = null
+        if (activity != null) {
+            val pad = (20 * activity.resources.displayMetrics.density).toInt()
+            bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = 0
+            }
+            label = TextView(activity).apply { text = "Getting files ready…" }
+            val layout = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pad, pad, pad, pad / 2)
+                addView(label)
+                addView(bar)
+            }
+            dialog = AlertDialog.Builder(activity)
+                .setTitle("Uploading test results")
+                .setView(layout)
+                .setCancelable(false)
+                .create()
+            dialog.show()
+        } else {
+            toast(appContext, "Uploading test results…")
+        }
+
+        val main = Handler(Looper.getMainLooper())
+        val progress: (Int, Int, String) -> Unit = { done, total, name ->
+            main.post {
+                val percent = if (total == 0) 100 else done * 100 / total
+                bar?.progress = percent
+                label?.text = "$percent%  ($done of $total files)\n$name"
+            }
+        }
+
         Thread {
             val message = try {
-                doUpload()
+                doUpload(progress)
             } catch (e: Exception) {
                 "Kledd upload failed: ${e.javaClass.simpleName}: ${e.message}"
             } finally {
                 running = false
             }
+            main.post {
+                try {
+                    dialog?.dismiss()
+                } catch (_: Exception) {
+                }
+            }
             toast(appContext, message)
         }.start()
     }
 
-    private fun doUpload(): String {
+    private fun doUpload(progress: (Int, Int, String) -> Unit): String {
         val logDir = File(DirectoryInitialization.userDirectory + "/log")
         val stamp = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date())
         val model = Build.MODEL.replace(Regex("[^A-Za-z0-9]+"), "-")
@@ -107,7 +155,9 @@ object KleddUploader {
 
         var ok = 0
         val failures = mutableListOf<String>()
-        for ((name, bytes) in uploads) {
+        for ((index, entry) in uploads.withIndex()) {
+            val (name, bytes) = entry
+            progress(index, uploads.size, name)
             var error = tryPut("$folder/$name", bytes)
             if (error != null) {
                 Thread.sleep(2000)
@@ -115,6 +165,7 @@ object KleddUploader {
             }
             if (error == null) ok++ else failures.add("$name ($error)")
         }
+        progress(uploads.size, uploads.size, "done")
         return if (failures.isEmpty()) {
             "Uploaded $ok files to $folder 💜"
         } else {

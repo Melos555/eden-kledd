@@ -86,7 +86,7 @@ class HomeSettingsFragment : Fragment() {
                     R.string.kledd_upload_test_results,
                     R.string.kledd_upload_test_results_description,
                     R.drawable.ic_share,
-                    { KleddUploader.upload(requireContext()) }
+                    { KleddUploader.upload(requireActivity()) }
                 )
             )
             add(
