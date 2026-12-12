@@ -781,6 +781,16 @@ struct Values {
 #endif
                                           "kledd_deindex", Category::RendererHacks};
 
+    // [Kledd] PowerVR test: never hand Vulkan a negative-height (flipped) viewport; flip Y in the
+    // last vertex-stage shader instead.
+    SwitchableSetting<bool> kledd_shader_yflip{linkage,
+#ifdef __ANDROID__
+                                               true,
+#else
+                                               false,
+#endif
+                                               "kledd_shader_yflip", Category::RendererHacks};
+
     // [Kledd] PowerVR last-vertex test (needs kledd_deindex): 0 = off, 1 = append one zero-area
     // triangle (3 vertices), 2 = append two (6 vertices) after each de-indexed draw.
     SwitchableSetting<u32, true> kledd_deindex_pad{linkage,

@@ -20,6 +20,14 @@ void ConvertDepthMode(EmitContext& ctx) {
     ctx.OpStore(ctx.output_position, vector);
 }
 
+void KleddFlipY(EmitContext& ctx) {
+    const Id type{ctx.F32[1]};
+    const Id position{ctx.OpLoad(ctx.F32[4], ctx.output_position)};
+    const Id y{ctx.OpCompositeExtract(type, position, 1u)};
+    const Id vector{ctx.OpCompositeInsert(ctx.F32[4], ctx.OpFNegate(type, y), position, 1u)};
+    ctx.OpStore(ctx.output_position, vector);
+}
+
 void SetFixedPipelinePointSize(EmitContext& ctx) {
     if (ctx.runtime_info.fixed_state_point_size) {
         const float point_size{*ctx.runtime_info.fixed_state_point_size};
@@ -144,6 +152,10 @@ void EmitEpilogue(EmitContext& ctx) {
         !ctx.profile.support_native_ndc) {
         ConvertDepthMode(ctx);
     }
+    if (ctx.runtime_info.kledd_flip_y &&
+        (ctx.stage == Stage::VertexB || ctx.stage == Stage::TessellationEval)) {
+        KleddFlipY(ctx);
+    }
     if (ctx.stage == Stage::Fragment) {
         AlphaTest(ctx);
     }
@@ -152,6 +164,9 @@ void EmitEpilogue(EmitContext& ctx) {
 void EmitEmitVertex(EmitContext& ctx, const IR::Value& stream) {
     if (ctx.runtime_info.convert_depth_mode && !ctx.profile.support_native_ndc) {
         ConvertDepthMode(ctx);
+    }
+    if (ctx.runtime_info.kledd_flip_y) {
+        KleddFlipY(ctx);
     }
     if (!ctx.profile.support_geometry_streams) {
         throw NotImplementedException("Geometry streams");

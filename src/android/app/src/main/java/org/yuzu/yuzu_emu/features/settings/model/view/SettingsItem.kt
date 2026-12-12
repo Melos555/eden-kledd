@@ -484,6 +484,13 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_SHADER_YFLIP,
+                    titleId = R.string.kledd_shader_yflip,
+                    descriptionId = R.string.kledd_shader_yflip_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,

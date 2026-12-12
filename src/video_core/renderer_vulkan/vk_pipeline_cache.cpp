@@ -301,6 +301,25 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     }
     info.force_early_z = key.state.early_z != 0;
     info.y_negate = key.state.y_negate != 0;
+    {
+        // [Kledd] Flip Y only in the last stage before rasterization.
+        const bool has_tess_eval{key.unique_hashes[3] != 0};
+        bool last_pre_raster = false;
+        switch (stage) {
+        case Shader::Stage::VertexB:
+            last_pre_raster = !has_geometry && !has_tess_eval;
+            break;
+        case Shader::Stage::TessellationEval:
+            last_pre_raster = !has_geometry;
+            break;
+        case Shader::Stage::Geometry:
+            last_pre_raster = true;
+            break;
+        default:
+            break;
+        }
+        info.kledd_flip_y = last_pre_raster && key.state.kledd_flip_y != 0;
+    }
     return info;
 }
 
@@ -509,6 +528,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     dynamic_features = {};
     dynamic_features.driver_id = device.GetDriverID();
     dynamic_features.driver_version = device.GetDriverVersion();
+    dynamic_features.has_nv_viewport_swizzle = device.IsNvViewportSwizzleSupported();
 
     // User granularity enforced in vulkan_device.cpp switch statement:
     //   Level 0: Core Dynamic States only

@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <bit>
 #include <numeric>
@@ -141,6 +142,22 @@ void FixedPipelineState::Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFe
     depth_enabled.Assign(regs.zeta_enable != 0 ? 1 : 0);
     depth_format.Assign(static_cast<u32>(regs.zeta.format));
     y_negate.Assign(regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft ? 1 : 0);
+
+    // [Kledd] PowerVR test: if viewport 0 would end up with a negative (flipped) height, the
+    // pipeline flips Y in the shader instead and the viewport stays positive.
+    kledd_flip_y.Assign(0);
+    if (Settings::values.kledd_shader_yflip.GetValue()) {
+        const auto& vp = regs.viewport_transform[0];
+        bool negative = std::signbit(vp.scale_y);
+        if (regs.window_origin.mode != Maxwell::WindowOrigin::Mode::UpperLeft) {
+            negative = !negative;
+        }
+        if (!features.has_nv_viewport_swizzle &&
+            vp.swizzle.y == Maxwell::ViewportSwizzle::NegativeY) {
+            negative = !negative;
+        }
+        kledd_flip_y.Assign(negative ? 1 : 0);
+    }
 
     bool use_last_provoking_vertex = false;
     const bool provoking_vertex_available = features.has_provoking_vertex;

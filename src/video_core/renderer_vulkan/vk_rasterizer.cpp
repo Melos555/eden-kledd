@@ -94,6 +94,12 @@ VkViewport GetViewportState(const Device& device, const Maxwell& regs, size_t in
         height = -height;
     }
 
+    // [Kledd] PowerVR test: the pipeline flips Y in the shader, so keep the viewport positive.
+    if (Settings::values.kledd_shader_yflip.GetValue() && height < 0.0f) {
+        y += height;
+        height = -height;
+    }
+
     const float reduce_z = regs.depth_mode == Maxwell::DepthMode::MinusOneToOne ? 1.0f : 0.0f;
     VkViewport viewport{
         .x = x,
