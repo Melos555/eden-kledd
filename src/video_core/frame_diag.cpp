@@ -260,7 +260,8 @@ void RequestCapture(std::string_view reason) {
         pRENDERDOC_GetAPI get_api = nullptr;
 #ifdef _WIN32
         if (HMODULE mod = GetModuleHandleA("renderdoc.dll")) {
-            get_api = reinterpret_cast<pRENDERDOC_GetAPI>(GetProcAddress(mod, "RENDERDOC_GetAPI"));
+            get_api = reinterpret_cast<pRENDERDOC_GetAPI>(
+                reinterpret_cast<void*>(GetProcAddress(mod, "RENDERDOC_GetAPI")));
         }
 #else
         if (void* mod = dlopen("librenderdoc.so", RTLD_NOW | RTLD_NOLOAD)) {
