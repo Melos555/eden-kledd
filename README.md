@@ -18,9 +18,8 @@ Not affiliated with or endorsed by the Eden team. Please don't report bugs from 
   <a href="https://github.com/Melos555/eden-kledd/releases/latest"><b>⬇️ Download the latest release (Windows / Linux)</b></a>
 </p>
 
-- **Windows:** `eden-kledd-v0.3-windows.zip`. Unzip anywhere and run `eden.exe`. It uses your normal Eden user folder (`%APPDATA%\eden`), so settings, keys and games carry over.
-- **Linux:** `eden-kledd-v0.3-linux-x86_64.tar.gz` or `eden-kledd-v0.3-x86_64.AppImage`. Built on Debian 13 (glibc 2.41, same as SteamOS), so the AppImage also runs on the Steam Deck.
-- **v0.3** is the Metroid Prime 4 performance build: scan fix always on, plus the texture, audio and mouse-gyro work listed below. No login needed to download.
+- **Windows:** `eden-kledd-v0.4-windows.zip`. Unzip anywhere and run `eden.exe` inside the `Eden Kledd v0.4` folder. It uses your normal Eden user folder (`%APPDATA%\eden`), so settings, keys and games carry over.
+- **v0.4** is the current Metroid Prime 4 build: everything from v0.3 plus Nomad's (ForgottenNomad31) texture fixes for the door freezes. Windows only for now; for Linux / Steam Deck, v0.3 is still on the [v0.3 release](https://github.com/Melos555/eden-kledd/releases/tag/v0.3). No login needed to download.
 
 ## Mods: 1080p + 120 FPS that don't break the scan visor
 
@@ -43,6 +42,16 @@ writes overlapped and the object IDs came back garbled. This fork downloads dept
 the guest format on the CPU, and does it asynchronously and only for the requested region, so there's no FPS cost.
 
 The fix is always on in the release.
+
+### New in v0.4 (v0.3 + Nomad's texture fixes)
+
+- **Nomad's (ForgottenNomad31) sparse texture fixes + sparse residency:** Prime 4's big lighting volumes are only refreshed where
+  they changed, instead of re-uploaded whole at every door. This is the door-freeze fix. Switch: Graphics → Ext. Graphics →
+  *[Kledd] Sparse texture fixes (Nomad)*.
+- **Faster ASTC decoding on the GPU** and **partial ASTC refresh** (only the rewritten rows are decoded again; steps aside
+  automatically with BC7). Switch: *[Kledd] Partial ASTC refresh (Nomad)*.
+- **Mouse gyro:** *keep the whole movement through hitches* (on by default), so a turn made during a hitch isn't cut short.
+- okboomerxd's delta texture upload is removed.
 
 ### New in v0.3 (Metroid Prime 4 performance build)
 
@@ -69,6 +78,7 @@ Tested on Windows with an RTX 2060 Mobile (6GB VRAM); testers on Linux and AMD.
 - All changes are in this repository's commit history, on top of upstream Eden snapshot `d8c6c59b6`.
 - Builds are made by **GitHub Actions** from this public source (see the [Actions tab](../../actions) and
   `.github/workflows/`). Nothing is compiled by hand.
+- The `v0.4` Windows zip is the Actions artifact of run [43265253860](../../actions/runs/43265253860), commit `3135a40`.
 - The `v0.3` release files are the Actions artifacts of runs
   [42986200649](../../actions/runs/42986200649) (Windows) and [42986223648](../../actions/runs/42986223648) (Linux), commit `d91b302`,
   renamed and uploaded to the release. (`v0.1-scanfix`: runs [39457072636](../../actions/runs/39457072636) and
