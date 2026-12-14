@@ -151,7 +151,7 @@ u32 DynamicDescriptorCount(u32 base_offset, u32 stride, u32 max_descriptors) {
     if (available < DESCRIPTOR_SIZE)
         return 1;
     auto const available_count = 1U + (available - DESCRIPTOR_SIZE) / stride;
-    return std::min(descriptor_limit, available_count);
+    return (std::min)(descriptor_limit, available_count);
 }
 
 struct UniformIndex {
@@ -1027,7 +1027,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                 });
             } else {
                 // A uniform index is resolved when drawing, so a single descriptor is enough
-                count = cbuf.has_index_cbuf ? 1 : std::min(count, sampled_dynamic_cap);
+                count = cbuf.has_index_cbuf ? 1 : (std::min)(count, sampled_dynamic_cap);
                 table_count = cbuf.has_index_cbuf || cbuf.has_secondary ? 0 : cbuf.table_count;
                 const bool is_integer{is_texture_pixel_format_integer(cbuf)};
                 index = descriptors.Add(TextureDescriptor{

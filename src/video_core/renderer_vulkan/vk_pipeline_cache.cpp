@@ -321,7 +321,7 @@ size_t GetTotalPipelineWorkers() {
     if (desired == 0) {
         return 1ULL;
     }
-    return std::min(max_core_threads, desired);
+    return (std::min)(max_core_threads, desired);
 #else
     return max_core_threads;
 #endif

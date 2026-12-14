@@ -54,7 +54,7 @@ void ArmInterface::LogPointedMemory(Kernel::KProcess* process,
     std::string msg = "Memory at registers:\n";
     const auto dump = [&](std::string_view label, u64 address, size_t bytes) {
         std::array<u64, 32> words{};
-        bytes = std::min(bytes, sizeof(words));
+        bytes = (std::min)(bytes, sizeof(words));
         if (!memory.IsValidVirtualAddressRange(address, bytes) ||
             !memory.ReadBlock(address, words.data(), bytes)) {
             return false;
@@ -62,7 +62,7 @@ void ArmInterface::LogPointedMemory(Kernel::KProcess* process,
         msg += std::format("{} @ {:016X}:\n", label, address);
         for (size_t i = 0; i < bytes / sizeof(u64); i += 4) {
             msg += std::format("  +{:03X}:", i * sizeof(u64));
-            for (size_t j = i; j < std::min(i + 4, bytes / sizeof(u64)); ++j) {
+            for (size_t j = i; j < (std::min)(i + 4, bytes / sizeof(u64)); ++j) {
                 msg += std::format(" {:016X}", words[j]);
             }
             msg += '\n';

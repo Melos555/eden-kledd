@@ -1184,12 +1184,12 @@ std::optional<TextureCacheRuntime::VicInputs> TextureCacheRuntime::PrepareVicInp
         std::max<u64>(u64(job.params.width) * job.params.height * 8, job.initial_surface.size());
     u64 raw_bytes = std::max<u64>(8, job.initial_slot.size());
     if (previous != vic_surfaces.end() && !previous->second.owner.expired()) {
-        output_bytes = std::max(output_bytes, previous->second.size);
-        raw_bytes = std::max(raw_bytes, previous->second.slot_size);
+        output_bytes = (std::max)(output_bytes, previous->second.size);
+        raw_bytes = (std::max)(raw_bytes, previous->second.slot_size);
     }
     for (const auto& stage : job.stages) {
         raw_bytes =
-            std::max(raw_bytes, u64(stage.params.input_width) * stage.params.input_height * 8);
+            (std::max)(raw_bytes, u64(stage.params.input_width) * stage.params.input_height * 8);
         if (stage.raw_read_pixels > raw_bytes / 8)
             return std::nullopt;
     }
@@ -1236,7 +1236,7 @@ void TextureCacheRuntime::RenderVic(std::span<Image*> images, const Tegra::Host1
     u64 raw_capacity = std::max<u64>({8, surface.slot_size, job.initial_slot.size()});
     for (const auto& stage : job.stages)
         raw_capacity =
-            std::max(raw_capacity, u64(stage.params.input_width) * stage.params.input_height * 8);
+            (std::max)(raw_capacity, u64(stage.params.input_width) * stage.params.input_height * 8);
     const auto grow = [&](vk::Buffer& target, u64& capacity, u64 requested) {
         if (capacity >= requested)
             return;
@@ -1424,11 +1424,11 @@ bool TextureCacheRuntime::ReadVicSurface(const std::shared_ptr<Tegra::Host1x::Vi
 TextureCacheRuntime::~TextureCacheRuntime() {
     u64 last_vic_tick{};
     for (const auto& pending : pending_vic_imports)
-        last_vic_tick = std::max(last_vic_tick, pending.tick);
+        last_vic_tick = (std::max)(last_vic_tick, pending.tick);
     for (const auto& pending : retired_vic_buffers)
-        last_vic_tick = std::max(last_vic_tick, pending.tick);
+        last_vic_tick = (std::max)(last_vic_tick, pending.tick);
     for (const auto& [key, surface] : vic_surfaces)
-        last_vic_tick = std::max(last_vic_tick, surface.tick);
+        last_vic_tick = (std::max)(last_vic_tick, surface.tick);
     if (!scheduler.IsFree(last_vic_tick))
         scheduler.Finish();
     pending_vic_imports.clear();
@@ -1679,7 +1679,7 @@ VkImageView TextureCacheRuntime::SnapshotAttachment(Image& image, const Attachme
     const u32 width = rescaled ? resolution.ScaleUp(image.info.size.width) : image.info.size.width;
     const u32 height =
         rescaled ? resolution.ScaleUp(image.info.size.height) : image.info.size.height;
-    const VkExtent2D extent{std::max(width >> level, 1u), std::max(height >> level, 1u)};
+    const VkExtent2D extent{(std::max)(width >> level, 1u), (std::max)(height >> level, 1u)};
     const VkFormat format =
         MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, image.info.format).format;
     const auto same_swizzle = [&](const VkComponentMapping& a) {
@@ -5690,8 +5690,8 @@ bool TextureCacheRuntime::UploadBcn(Image& image, const VideoCommon::BcnCacheEnt
     size_t staging_size = 0;
     for (u32 layer = 0; layer < entry.layers; ++layer) {
         for (u32 level = 0; level < entry.levels; ++level) {
-            const u32 width = std::max(1U, entry.width >> level);
-            const u32 height = std::max(1U, entry.height >> level);
+            const u32 width = (std::max)(1U, entry.width >> level);
+            const u32 height = (std::max)(1U, entry.height >> level);
             const size_t size = size_t{(width + 3) / 4} * ((height + 3) / 4) * block_bytes;
             const u8 source = level < sources.size() ? sources[level] : 2;
             if (source != 2) {

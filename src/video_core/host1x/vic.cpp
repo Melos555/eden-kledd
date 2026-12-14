@@ -271,9 +271,9 @@ void Vic::Execute() noexcept {
         }
         size_t slot_pixels = gpu_slot_pixels;
         if (job) {
-            slot_pixels = std::max(slot_pixels, job->initial_slot.size() / sizeof(Pixel));
+            slot_pixels = (std::max)(slot_pixels, job->initial_slot.size() / sizeof(Pixel));
             for (const auto& stage : job->stages)
-                slot_pixels = std::max(slot_pixels, size_t(stage.params.input_width) *
+                slot_pixels = (std::max)(slot_pixels, size_t(stage.params.input_width) *
                                                         stage.params.input_height);
         }
         capture_previous = job && job->needs_previous && VicCaptureEnabled();
@@ -337,7 +337,7 @@ void Vic::Execute() noexcept {
         }
         if (accelerated) {
             gpu_reference_config = config;
-            gpu_surface_pixels = std::max({gpu_surface_pixels, size_t(width) * height,
+            gpu_surface_pixels = (std::max)({gpu_surface_pixels, size_t(width) * height,
                                            job->initial_surface.size() / sizeof(Pixel)});
             gpu_slot_pixels = slot_pixels;
             has_decoded_frame |= decoded_frame;

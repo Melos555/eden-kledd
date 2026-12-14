@@ -640,7 +640,7 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedBatch(std::span<const std::pa
         size_t next_size = tmp[i].second;
         if (cur_addr + cur_size >= next_addr) {
             // overlapping or contiguous
-            const DAddr end = std::max(cur_addr + cur_size, next_addr + next_size);
+            const DAddr end = (std::max)(cur_addr + cur_size, next_addr + next_size);
             cur_size = end - cur_addr;
         } else {
             coalesced.emplace_back(cur_addr, cur_size);

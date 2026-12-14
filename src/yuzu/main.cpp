@@ -86,8 +86,8 @@ static Qt::HighDpiScaleFactorRoundingPolicy GetHighDpiRoundingPolicy() {
     constexpr qreal minimum_width = 1350.0;
     constexpr qreal minimum_height = 900.0;
 
-    const qreal width_ratio = std::max(1.0, real_width / minimum_width);
-    const qreal height_ratio = std::max(1.0, real_height / minimum_height);
+    const qreal width_ratio = (std::max)(1.0, real_width / minimum_width);
+    const qreal height_ratio = (std::max)(1.0, real_height / minimum_height);
 
     // Get the lower of the 2 ratios and truncate, this is the maximum integer scale.
     const qreal max_ratio = std::trunc(std::min(width_ratio, height_ratio));

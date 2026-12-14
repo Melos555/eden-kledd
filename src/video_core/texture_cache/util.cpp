@@ -1445,8 +1445,8 @@ GuestLevelHash HashGuestLevel(std::span<const u8> src, u32 width, u32 height, u3
                 }
                 const u32 row = ((block_row << block_height) + gob_y) * Tegra::Texture::GOB_SIZE_Y;
                 const u32 x = gob_x * Tegra::Texture::GOB_SIZE_X;
-                const u32 rows = row < height ? std::min(Tegra::Texture::GOB_SIZE_Y, height - row) : 0;
-                const u32 cols = x < width_bytes ? std::min(Tegra::Texture::GOB_SIZE_X, width_bytes - x) : 0;
+                const u32 rows = row < height ? (std::min)(Tegra::Texture::GOB_SIZE_Y, height - row) : 0;
+                const u32 cols = x < width_bytes ? (std::min)(Tegra::Texture::GOB_SIZE_X, width_bytes - x) : 0;
                 if (offset + Tegra::Texture::GOB_SIZE > src.size()) {
                     flush_run();
                     result.scan.complete = false;

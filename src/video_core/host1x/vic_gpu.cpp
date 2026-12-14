@@ -63,8 +63,8 @@ std::optional<VicGpuJob> MakeVicGpuJob(const ConfigStruct& c, const VicFrames& f
         const u32 input_height = (s.surface_config.slot_surface_height + 1) * (interlaced ? 2 : 1);
         if (f.GetWidth() <= 0 || f.GetHeight() <= 0)
             return reject("invalid decoded extent");
-        const u32 read_width = std::min(input_width, u32(f.GetWidth()));
-        const u32 read_height = std::min(input_height, u32(f.GetHeight()));
+        const u32 read_width = (std::min)(input_width, u32(f.GetWidth()));
+        const u32 read_height = (std::min)(input_height, u32(f.GetHeight()));
         const bool planar = f.GetPixelFormat() == AV_PIX_FMT_YUV420P;
         if (!planar && f.GetPixelFormat() != AV_PIX_FMT_NV12)
             return reject("input format not implemented by CPU VIC");
@@ -85,17 +85,17 @@ std::optional<VicGpuJob> MakeVicGpuJob(const ConfigStruct& c, const VicFrames& f
                                        (planar && std::abs(s64(f.GetStride(2))) < uv_stride)))
             return reject("plane stride");
         const u32 rect_left =
-            std::max(endpoint(c.output_config.target_rect_left), endpoint(s.config.dest_rect_left));
-        const u32 rect_right = std::min(endpoint(c.output_config.target_rect_right),
+            (std::max)(endpoint(c.output_config.target_rect_left), endpoint(s.config.dest_rect_left));
+        const u32 rect_right = (std::min)(endpoint(c.output_config.target_rect_right),
                                         endpoint(s.config.dest_rect_right));
         const u32 rect_top =
-            std::max(endpoint(c.output_config.target_rect_top), endpoint(s.config.dest_rect_top));
-        const u32 rect_bottom = std::min(endpoint(c.output_config.target_rect_bottom),
+            (std::max)(endpoint(c.output_config.target_rect_top), endpoint(s.config.dest_rect_top));
+        const u32 rect_bottom = (std::min)(endpoint(c.output_config.target_rect_bottom),
                                          endpoint(s.config.dest_rect_bottom));
-        const u32 left = std::max(endpoint(s.config.source_rect_left), rect_left);
-        const u32 right = std::min({endpoint(s.config.source_rect_right), rect_right, width});
-        const u32 top = std::max(endpoint(s.config.source_rect_top), rect_top);
-        const u32 bottom = std::min({endpoint(s.config.source_rect_bottom), rect_bottom, height});
+        const u32 left = (std::max)(endpoint(s.config.source_rect_left), rect_left);
+        const u32 right = (std::min)({endpoint(s.config.source_rect_right), rect_right, width});
+        const u32 top = (std::max)(endpoint(s.config.source_rect_top), rect_top);
+        const u32 bottom = (std::min)({endpoint(s.config.source_rect_bottom), rect_bottom, height});
         if (right < left || bottom < top || rect_right < rect_left)
             return reject("invalid CPU blend rectangle");
         VicGpuSlot stage;
@@ -118,7 +118,7 @@ std::optional<VicGpuJob> MakeVicGpuJob(const ConfigStruct& c, const VicFrames& f
         p.dst_y = top;
         p.work_width = s.color_matrix.matrix_enable
                            ? right - left
-                           : std::min(right - left, rect_right - rect_left);
+                           : (std::min)(right - left, rect_right - rect_left);
         p.work_height = bottom - top;
         if (p.work_width && p.work_height) {
             stage.raw_read_pixels =
@@ -183,7 +183,7 @@ std::optional<VicGpuJob> MakeVicGpuJob(const ConfigStruct& c, const VicFrames& f
         for (const auto& [begin, limit] : spans) {
             if (begin > end)
                 break;
-            end = std::max(end, limit);
+            end = (std::max)(end, limit);
         }
         job.needs_previous |= end < width;
     }

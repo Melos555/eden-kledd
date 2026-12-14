@@ -69,7 +69,7 @@ BcnConvertDialog::BcnConvertDialog(QWidget* parent, u64 program_id, const QStrin
     mode->addItem(tr("Compact"), static_cast<int>(VideoCommon::BcnConvertMode::Compact));
     mode->addItem(tr("Smallest"), static_cast<int>(VideoCommon::BcnConvertMode::Smallest));
     mode->setCurrentIndex(
-        std::max(0, mode->findData(int(Settings::values.bcn_convert_mode.GetValue()))));
+        (std::max)(0, mode->findData(int(Settings::values.bcn_convert_mode.GetValue()))));
     auto* mode_label = new QLabel(tr("Quality mode:"), this);
     grid->addWidget(mode_label, 2, 0);
     grid->addWidget(mode, 2, 1, 1, 2);
@@ -88,7 +88,7 @@ BcnConvertDialog::BcnConvertDialog(QWidget* parent, u64 program_id, const QStrin
                                "original. The size stays the same. Only affects textures "
                                "stored as BC7."));
     bc7_quality->setCurrentIndex(
-        std::max(0, bc7_quality->findData(Settings::values.bcn_convert_bc7_effort.GetValue())));
+        (std::max)(0, bc7_quality->findData(Settings::values.bcn_convert_bc7_effort.GetValue())));
     auto* bc7_label = new QLabel(tr("BC7 quality:"), this);
     grid->addWidget(bc7_label, 4, 0);
     grid->addWidget(bc7_quality, 4, 1, 1, 2);

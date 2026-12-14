@@ -159,10 +159,10 @@ VicShaderResult RunVicShader(const std::string &path,
   static Context c;
   const auto &p = job.params;
   const size_t output_capacity =
-      std::max(size_t(p.width) * p.height * 8, job.initial_surface.size());
+      (std::max)(size_t(p.width) * p.height * 8, job.initial_surface.size());
   size_t raw_capacity = std::max<size_t>(8, job.initial_slot.size());
   for (const auto &stage : job.stages) {
-    raw_capacity = std::max(raw_capacity, size_t(stage.params.input_width) *
+    raw_capacity = (std::max)(raw_capacity, size_t(stage.params.input_width) *
                                               stage.params.input_height * 8);
     if (stage.raw_read_pixels > raw_capacity / 8)
       throw std::runtime_error("Raw read exceeds retained allocation");

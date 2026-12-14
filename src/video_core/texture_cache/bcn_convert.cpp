@@ -223,7 +223,7 @@ struct Choice {
 };
 
 int Bc7Effort(const BcnConvertOptions& options) {
-    return options.bc7_effort >= 0 ? std::min(options.bc7_effort, 6) : 4;
+    return options.bc7_effort >= 0 ? (std::min)(options.bc7_effort, 6) : 4;
 }
 
 int Bc1Level(const BcnConvertOptions& options) {
@@ -652,8 +652,8 @@ ExportState InspectExport(const fs::path& json_path, const PackedTextures& packe
 }
 
 u32 WorkerThreads(const BcnConvertOptions& options) {
-    const u32 cores = std::max(1U, std::thread::hardware_concurrency());
-    return options.threads ? options.threads : std::max(1U, cores - 1);
+    const u32 cores = (std::max)(1U, std::thread::hardware_concurrency());
+    return options.threads ? options.threads : (std::max)(1U, cores - 1);
 }
 } // Anonymous namespace
 
@@ -662,7 +662,7 @@ double EstimateConvertSeconds(double mpx, const BcnConvertOptions& options) {
     // effort. Modes that store some textures as BC1 come out faster; this stays on the safe side.
     static constexpr double Decode = 0.06;
     static constexpr std::array<double, 7> Bc7 = {0.14, 0.30, 0.48, 0.65, 0.82, 2.6, 5.3};
-    const int effort = options.bc7_effort >= 0 ? std::min(options.bc7_effort, 6) : 4;
+    const int effort = options.bc7_effort >= 0 ? (std::min)(options.bc7_effort, 6) : 4;
     const double rate = Decode + (options.formats.bc7 ? Bc7[effort] : 0.5);
     return mpx * rate / WorkerThreads(options);
 }
