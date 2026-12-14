@@ -44,6 +44,9 @@ public:
     ~ComputePass();
 
 protected:
+    /// Creates another pipeline from this pass's shader and layout.
+    [[nodiscard]] vk::Pipeline CreatePipeline(std::optional<u32> optional_subgroup_size) const;
+
     const Device& device;
     vk::DescriptorUpdateTemplate descriptor_template;
     vk::PipelineLayout layout;
@@ -145,8 +148,11 @@ public:
                              MemoryAllocator& memory_allocator_);
     ~ASTCDecoderPass();
 
+    /// Decodes each level in `swizzles`; with `rows`, only the block rows [first, second) of
+    /// the matching level (a partial refresh).
     void Assemble(Image& image, const StagingBufferRef& map,
-                  std::span<const VideoCommon::SwizzleParameters> swizzles);
+                  std::span<const VideoCommon::SwizzleParameters> swizzles,
+                  std::span<const std::pair<u32, u32>> rows = {});
 
 private:
     /// eden-kledd: decode ASTC into a temporary RGBA8 image, then encode BC7 on the GPU
@@ -162,6 +168,8 @@ private:
     MemoryAllocator& memory_allocator;
     DescriptorPool& descriptor_pool;
     std::optional<BC7EncodePass> bc7_encode_pass;
+    /// Default subgroup size, for blocks too large to gain from the wave32 pipeline.
+    vk::Pipeline large_block_pipeline;
 };
 
 class BlockLinearUnswizzle3DPass final : public ComputePass {
