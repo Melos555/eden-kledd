@@ -27,7 +27,7 @@
 namespace {
 QString FormatDuration(double seconds) {
     if (seconds < 60) {
-        return QObject::tr("about %1 s").arg(std::max(1, int(std::lround(seconds))));
+        return QObject::tr("about %1 s").arg((std::max)(1, int(std::lround(seconds))));
     }
     return QObject::tr("about %1 min").arg(int(std::lround(seconds / 60)));
 }
@@ -102,10 +102,10 @@ BcnConvertDialog::BcnConvertDialog(QWidget* parent, u64 program_id, const QStrin
         }
     }
 
-    const int cores = static_cast<int>(std::max(1U, std::thread::hardware_concurrency()));
+    const int cores = static_cast<int>((std::max)(1U, std::thread::hardware_concurrency()));
     threads = new QSpinBox(this);
     threads->setRange(1, cores);
-    threads->setValue(std::max(1, cores - 1));
+    threads->setValue((std::max)(1, cores - 1));
     grid->addWidget(new QLabel(tr("CPU threads:"), this), 5, 0);
     grid->addWidget(threads, 5, 1);
     grid->setColumnStretch(1, 1);

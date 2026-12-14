@@ -1193,7 +1193,7 @@ std::optional<TextureCacheRuntime::VicInputs> TextureCacheRuntime::PrepareVicInp
         if (stage.raw_read_pixels > raw_bytes / 8)
             return std::nullopt;
     }
-    if (std::max(output_bytes, raw_bytes) > device.GetMaxStorageBufferRange())
+    if ((std::max)(output_bytes, raw_bytes) > device.GetMaxStorageBufferRange())
         return std::nullopt;
     VicInputs inputs;
     for (const auto& stage : job.stages) {

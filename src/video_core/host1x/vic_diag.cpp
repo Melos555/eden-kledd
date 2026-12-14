@@ -80,7 +80,7 @@ void CaptureFrame(std::span<const u8> bgra, u32 width, u32 height) {
     const double count = double(width) * height;
     const double mean = sum / count;
     metrics << frame << ',' << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()
-            << ',' << mean << ',' << std::sqrt(std::max(0.0, squared / count - mean * mean))
+            << ',' << mean << ',' << std::sqrt((std::max)(0.0, squared / count - mean * mean))
             << ',' << edges / count << ',' << double(black) / count << '\n';
 }
 }
