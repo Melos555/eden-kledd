@@ -4,6 +4,8 @@
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <chrono>
 #include <chrono>
 #include <span>
 
@@ -435,6 +437,9 @@ void System::Start() {
     frames_elapsed = 0;
     state = State::Started;
     active = true;
+    frames_since_update = 0;
+    update_gaps.fill(0);
+    update_gap_index = 0;
 }
 
 void System::Stop() {
@@ -543,6 +548,8 @@ Result System::Update(std::span<const u8> input, std::span<u8> performance, std:
 
     adsp_rendered_event->Clear(core.Kernel());
     num_times_updated++;
+    update_gaps[update_gap_index++ % update_gaps.size()] = frames_since_update;
+    frames_since_update = 0;
     if (Diag::Enabled() && session_id == 0) {
         Diag::OnUpdate();
     }
@@ -597,6 +604,25 @@ void System::SendCommandToDsp() {
             terminate_event.Reset();
             const auto remaining_command_count{audio_renderer.GetRemainCommandCount(session_id)};
             u64 command_size{0};
+
+            // eden-kledd (okboomerxd's audio hold): a game that has stopped calling RequestUpdate
+            // (loading hitch, starved audio thread) has fallen behind the DSP. Hardware would
+            // render on and loop whatever the game could not refill; hold instead, so the sound
+            // pauses and resumes in step with the game. The event is still signalled so the game
+            // can catch up. Melos: without it Prime 4's cutscenes drift (logs/cutscene-sync.md).
+            if (remaining_command_count == 0 && num_times_updated > 0) {
+                const u32 usual_gap{*std::min_element(update_gaps.begin(), update_gaps.end())};
+                const u32 hold_after{(std::max)(4u, usual_gap * 3)};
+                if (frames_since_update >= hold_after) {
+                    frames_since_update++;
+                    held_frames_since_log++;
+                    longest_gap_since_log = (std::max)(longest_gap_since_log, frames_since_update);
+                    LogHoldIfDue();
+                    adsp_rendered_event->Signal(core.Kernel());
+                    return;
+                }
+            }
+            frames_since_update++;
 
             if (remaining_command_count) {
                 adsp_behind = true;
@@ -824,6 +850,23 @@ u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time
         i++;
     }
     return voices_dropped;
+}
+
+void System::LogHoldIfDue() {
+    const auto now{std::chrono::steady_clock::now()};
+    if (last_hold_log.time_since_epoch().count() != 0 &&
+        now - last_hold_log < std::chrono::seconds{2}) {
+        return;
+    }
+    const u32 usual_gap{*std::min_element(update_gaps.begin(), update_gaps.end())};
+    LOG_WARNING(Service_Audio,
+                "Audio renderer session {}: game late with updates, held {} frames ({} ms), "
+                "longest gap {} frames, usual gap {} frames",
+                session_id, held_frames_since_log, held_frames_since_log * 5,
+                longest_gap_since_log, usual_gap);
+    held_frames_since_log = 0;
+    longest_gap_since_log = 0;
+    last_hold_log = now;
 }
 
 } // namespace AudioCore::Renderer
