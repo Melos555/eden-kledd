@@ -59,7 +59,7 @@ public:
         //DEBUG_ASSERT(!args[index].IsEmpty() || GetArgTypeOf(op, index) == IR::Type::Opaque && "Inst::GetArg: index {} is empty", index, args[index].GetType());
         return args[index];
     }
-    void SetArg(size_t index, Value value) noexcept;
+    void SetArg(size_t index, const Value& value) noexcept;
 
     inline void Invalidate() noexcept {
         ClearArgs();

@@ -455,9 +455,6 @@ OGLTexture MakeImage(const VideoCommon::ImageInfo& info, GLenum gl_internal_form
     case Settings::AstcRecompression::Bc3:
         return is_srgb ? GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT : GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
         break;
-    case Settings::AstcRecompression::Bc7:
-    case Settings::AstcRecompression::Bc7Cpu:
-        return is_srgb ? GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM : GL_COMPRESSED_RGBA_BPTC_UNORM;
     default:
         return is_srgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
     }
@@ -470,6 +467,9 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, ProgramManager& 
     : device{device_}, state_tracker{state_tracker_}, staging_buffer_pool{staging_buffer_pool_},
       util_shaders(program_manager), format_conversion_pass{util_shaders},
       resolution{Settings::values.resolution_info} {
+    // No logical-sampling shaders here: the shared surface model stays off (a Vulkan renderer
+    // before this one may have turned it on).
+    VideoCommon::SetSurfaceModelActive(false);
     static constexpr std::array TARGETS{GL_TEXTURE_1D_ARRAY, GL_TEXTURE_2D_ARRAY, GL_TEXTURE_3D};
     for (size_t i = 0; i < TARGETS.size(); ++i) {
         const GLenum target = TARGETS[i];
@@ -524,7 +524,7 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, ProgramManager& 
     }
     const auto set_view = [this](Shader::TextureType type, GLuint handle) {
         if (device.HasDebuggingToolAttached()) {
-            const std::string name = fmt::format("NullImage {}", type);
+            const std::string name = std::format("NullImage {}", type);
             glObjectLabel(GL_TEXTURE, handle, static_cast<GLsizei>(name.size()), name.data());
         }
         null_image_views[static_cast<size_t>(type)] = handle;
@@ -655,9 +655,7 @@ void TextureCacheRuntime::BlitFramebuffer(Framebuffer* dst, Framebuffer* src,
 
 void TextureCacheRuntime::AccelerateImageUpload(Image& image, const StagingBufferMap& map,
                                                 std::span<const SwizzleParameters> swizzles,
-                                                u32 z_src_start, u32 z_image_start, u32 z_count,
-                                                [[maybe_unused]] std::span<const u8> slice_has_data,
-                                                [[maybe_unused]] bool image_already_uploaded) {
+                                                u32 z_start, u32 z_count) {
     switch (image.info.type) {
     case ImageType::e2D:
         if (IsPixelFormatASTC(image.info.format)) {

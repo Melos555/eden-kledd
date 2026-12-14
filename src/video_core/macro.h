@@ -232,6 +232,11 @@ struct MacroEngine {
     }
     // Compiles the macro if its not in the cache, and executes the compiled macro
     void Execute(Core::System& system, Engines::Maxwell3D& maxwell3d, u32 method, std::span<const u32> parameters);
+    /// The code hash of the macro at this position once it ran (0 before).
+    [[nodiscard]] u64 CachedHash(u32 position) const {
+        const auto it = macro_cache.find(position);
+        return it != macro_cache.end() ? it->second.hash : 0;
+    }
     AnyCachedMacro Compile(Core::System& system, Engines::Maxwell3D& maxwell3d, std::span<const u32> code);
     struct CacheInfo {
         AnyCachedMacro program;

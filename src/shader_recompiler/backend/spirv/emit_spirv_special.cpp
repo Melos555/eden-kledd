@@ -23,7 +23,13 @@ void ConvertDepthMode(EmitContext& ctx) {
 void SetFixedPipelinePointSize(EmitContext& ctx) {
     if (ctx.runtime_info.fixed_state_point_size) {
         const float point_size{*ctx.runtime_info.fixed_state_point_size};
-        ctx.OpStore(ctx.output_point_size, ctx.Const(point_size));
+        Id value{ctx.Const(point_size)};
+        if (ctx.uses_fixed_point_size_rescaling) {
+            // In pixels of the render target: scaled with it, as shader-written sizes are
+            // (RescalingPass). The down factor is 1 in draws that aren't scaled.
+            value = ctx.OpFDiv(ctx.F32[1], value, EmitResolutionDownFactor(ctx));
+        }
+        ctx.OpStore(ctx.output_point_size, value);
     }
 }
 

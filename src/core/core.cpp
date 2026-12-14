@@ -4,7 +4,6 @@
 #include <array>
 #include <atomic>
 #include <memory>
-#include <unordered_map>
 #include <utility>
 
 #include "game_settings.h"
@@ -17,6 +16,7 @@
 #include "common/string_util.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
+#include "core/arm/dynarmic/jit_warmup.h"
 
 #include "launch_timestamp_cache.h"
 #include "core/core_timing.h"
@@ -32,6 +32,10 @@
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/gpu_dirty_memory_manager.h"
 #include "core/hle/kernel/k_memory_manager.h"
+#include "common/watchdog.h"
+#include "core/arm/debug.h"
+#include "core/hle/kernel/k_light_lock.h"
+#include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_resource_limit.h"
 #include "core/hle/kernel/k_scheduler.h"
@@ -81,7 +85,7 @@ FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,
         std::vector<FileSys::VirtualFile> concat;
 
         for (u32 i = 0; i < 0x10; ++i) {
-            const auto file_name = fmt::format("{:02X}", i);
+            const auto file_name = std::format("{:02X}", i);
             auto next = dir->GetFile(file_name);
 
             if (next != nullptr) {
@@ -251,36 +255,12 @@ struct System::Impl {
         }
     }
 
-    bool IsApplicationStalled() const {
-        // eden-kledd: switched off, the audio no longer freezes while the guest is stalled
-        // eden-kledd v2 golden: audio hold locked on, the setting is ignored
-        return is_stalled.load(std::memory_order_relaxed);
-    }
-
-    void NotifyNVDECChannelOpen(u64 process_id) {
-        std::scoped_lock lock{nvdec_active_mutex};
-        ++nvdec_active_channels[process_id];
-    }
-
-    void NotifyNVDECChannelClose(u64 process_id) {
-        std::scoped_lock lock{nvdec_active_mutex};
-        const auto it = nvdec_active_channels.find(process_id);
-        if (it == nvdec_active_channels.end()) {
-            return;
-        }
-        if (--it->second == 0) {
-            nvdec_active_channels.erase(it);
-        }
+    void SetNVDECActive(bool is_nvdec_active) {
+        nvdec_active = is_nvdec_active;
     }
 
     bool GetNVDECActive() {
-        std::scoped_lock lock{nvdec_active_mutex};
-        return !nvdec_active_channels.empty();
-    }
-
-    bool IsNVDECActiveForProcess(u64 process_id) {
-        std::scoped_lock lock{nvdec_active_mutex};
-        return nvdec_active_channels.contains(process_id);
+        return nvdec_active;
     }
 
     void InitializeDebugger(System& system, u16 port) {
@@ -374,6 +354,19 @@ struct System::Impl {
             ShutdownMainProcess();
             return init_result;
         }
+        // The JIT warm-up list of this build of the application, compiled by each core first.
+        if (const Kernel::KProcess* const app = kernel.ApplicationProcess()) {
+            JitWarmup::Instance().Load(app->GetProgramId(), system.GetApplicationProcessBuildID(),
+                                       GetInteger(app->GetEntryPoint()));
+            // Each core compiles the list in the background while the rest of the boot (the
+            // pipeline cache above all) loads.
+            for (std::size_t core = 0; core < Hardware::NUM_CPU_CORES; ++core) {
+                if (Core::ArmInterface* const arm = app->GetArmInterface(core)) {
+                    arm->StartJitWarmup();
+                }
+            }
+        }
+
         // Waiting for GPU before initializing CPU
         cpu_manager.Initialize();
 
@@ -421,6 +414,7 @@ struct System::Impl {
 
     void ShutdownMainProcess() {
         SetShuttingDown(true);
+        JitWarmup::Instance().Shutdown();
         Common::ADPF::Shutdown();
 
         // Reset per-game flags
@@ -438,16 +432,16 @@ struct System::Impl {
         kernel.SuspendEmulation(true);
         kernel.CloseServices();
         kernel.ShutdownCores();
-        // Eden PR #4640: before the services. The cheat engine's tick still runs on the timing
-        // thread here and reads the controllers through the service manager (it crashed in a
-        // freed mutex when a game with cheats was stopped). Its reset removes the tick and waits.
-        cheat_engine.reset();
         services.reset();
         service_manager.reset();
         fs_controller.Reset();
+        cheat_engine.reset();
         core_timing.ClearPendingEvents();
         app_loader.reset();
         audio_core.reset();
+        // Video decoders can hold frames decoded on the renderer's Vulkan device.
+        if (host1x_core)
+            host1x_core->StopAllDevices();
         gpu_core.reset();
         host1x_core.reset();
         perf_stats.reset();
@@ -526,8 +520,6 @@ struct System::Impl {
 
     std::array<u64, Core::Hardware::NUM_CPU_CORES> dynarmic_ticks{};
     std::array<u8, 0x20> build_id{};
-    u64 kledd_main_begin{};
-    u64 kledd_main_size{};
 
     std::string current_application_filepath;
 
@@ -541,10 +533,8 @@ struct System::Impl {
 
     mutable std::mutex suspend_guard;
     std::mutex general_channel_mutex;
-    std::mutex nvdec_active_mutex;
-    std::unordered_map<u64, u32> nvdec_active_channels;
     std::atomic_bool is_paused{};
-    /// Set while StallApplication holds the guest suspended waiting for the GPU
+    /// Set while StallApplication holds the guest suspended (waiting for the GPU)
     std::atomic_bool is_stalled{};
     std::atomic_bool is_shutting_down{};
     std::atomic_bool is_powered_on{};
@@ -552,6 +542,7 @@ struct System::Impl {
     bool extended_memory_layout : 1 = false;
     bool exit_locked : 1 = false;
     bool exit_requested : 1 = false;
+    bool nvdec_active : 1 = false;
 
     void EnsureGeneralChannelInitialized(System& system) {
         if (!general_channel_event) {
@@ -573,6 +564,44 @@ const CpuManager& System::GetCpuManager() const {
     return impl->cpu_manager;
 }
 
+namespace {
+u64 game_threads_watchdog_state = 0;
+
+/// Each guest thread of the game: state, what it waits on and its call stack, for the watchdog.
+std::string DescribeGameThreads(System& system) {
+    // The process's thread list lock is a kernel lock, taken like other host threads do.
+    static thread_local bool registered = false;
+    if (!registered) {
+        system.RegisterHostThread();
+        registered = true;
+    }
+    Kernel::KProcess* const process = system.ApplicationProcess();
+    if (process == nullptr) {
+        return "no game running";
+    }
+    std::string text;
+    Kernel::KScopedLightLock lock{process->GetListLock()};
+    for (const Kernel::KThread& thread : process->GetThreadList()) {
+        text += std::format("\n    thread {} '{}' priority {} core {}: {} ({})",
+                            thread.GetThreadId(), GetThreadName(&thread).value_or("?"),
+                            thread.GetPriority(), thread.GetActiveCore(), GetThreadState(&thread),
+                            GetThreadWaitReason(&thread));
+        size_t frames = 0;
+        for (const BacktraceEntry& entry : GetBacktrace(&thread)) {
+            if (++frames > 12) {
+                break;
+            }
+            text += std::format(" < {}+{:#x}", entry.module, entry.offset);
+            if (!entry.name.empty()) {
+                // Template names can run to thousands of characters; the log cuts long lines.
+                text += "(" + entry.name.substr(0, 160) + ")";
+            }
+        }
+    }
+    return text;
+}
+} // Anonymous namespace
+
 void System::Initialize() {
     impl->Initialize(*this);
 }
@@ -582,6 +611,7 @@ void System::Run() {
 }
 
 void System::Pause() {
+    Common::Watchdog::Suspend();
     impl->Pause();
 }
 
@@ -590,6 +620,8 @@ bool System::IsPaused() const {
 }
 
 void System::ShutdownMainProcess() {
+    Common::Watchdog::Suspend();
+    Common::Watchdog::RemoveState(std::exchange(game_threads_watchdog_state, 0));
     impl->ShutdownMainProcess();
 }
 
@@ -616,23 +648,15 @@ void System::UnstallApplication() {
 }
 
 bool System::IsApplicationStalled() const {
-    return impl->IsApplicationStalled();
+    return impl->is_stalled.load(std::memory_order_relaxed);
 }
 
-void System::NotifyNVDECChannelOpen(u64 process_id) {
-    impl->NotifyNVDECChannelOpen(process_id);
-}
-
-void System::NotifyNVDECChannelClose(u64 process_id) {
-    impl->NotifyNVDECChannelClose(process_id);
+void System::SetNVDECActive(bool is_nvdec_active) {
+    impl->SetNVDECActive(is_nvdec_active);
 }
 
 bool System::GetNVDECActive() {
     return impl->GetNVDECActive();
-}
-
-bool System::IsNVDECActiveForProcess(u64 process_id) {
-    return impl->IsNVDECActiveForProcess(process_id);
 }
 
 void System::InitializeDebugger() {
@@ -641,7 +665,12 @@ void System::InitializeDebugger() {
 
 SystemResultStatus System::Load(Frontend::EmuWindow& emu_window, const std::string& filepath,
                                 Service::AM::FrontendAppletParameters& params) {
-    return impl->Load(*this, emu_window, filepath, params);
+    const SystemResultStatus result = impl->Load(*this, emu_window, filepath, params);
+    if (result == SystemResultStatus::Success && game_threads_watchdog_state == 0) {
+        game_threads_watchdog_state =
+            Common::Watchdog::AddState("Game threads", [this] { return DescribeGameThreads(*this); });
+    }
+    return result;
 }
 
 bool System::IsPoweredOn() const {
@@ -943,19 +972,6 @@ void System::SetApplicationProcessBuildID(const CurrentBuildProcessID& id) {
 
 const System::CurrentBuildProcessID& System::GetApplicationProcessBuildID() const {
     return impl->build_id;
-}
-
-void System::SetMainModuleRegion(u64 begin, u64 size) {
-    impl->kledd_main_begin = begin;
-    impl->kledd_main_size = size;
-}
-
-u64 System::GetMainModuleBegin() const {
-    return impl->kledd_main_begin;
-}
-
-u64 System::GetMainModuleSize() const {
-    return impl->kledd_main_size;
 }
 
 Service::SM::ServiceManager& System::ServiceManager() {

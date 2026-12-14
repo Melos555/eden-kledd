@@ -1,10 +1,12 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 
 #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
 #include "audio_core/renderer/command/sink/device.h"
@@ -14,10 +16,10 @@ namespace AudioCore::Renderer {
 
 void DeviceSinkCommand::Dump([[maybe_unused]] const AudioRenderer::CommandListProcessor& processor,
                              std::string& string) {
-    string += fmt::format("DeviceSinkCommand\n\t{} session {} input_count {}\n\tinputs: ",
+    string += std::format("DeviceSinkCommand\n\t{} session {} input_count {}\n\tinputs: ",
                           std::string_view(name), session_id, input_count);
     for (u32 i = 0; i < input_count; i++) {
-        string += fmt::format("{:02X}, ", inputs[i]);
+        string += std::format("{:02X}, ", inputs[i]);
     }
     string += "\n";
 }
@@ -43,6 +45,23 @@ void DeviceSinkCommand::Process(const AudioRenderer::CommandListProcessor& proce
         for (u32 index = 0; index < out_buffer.frames; index++) {
             samples[index * input_count + channel] =
                 static_cast<s16>(std::clamp(sample_buffer[offset + index], min, max));
+        }
+    }
+
+    // EDEN_AUDIO_DUMP=<path>: raw s16 little-endian of every mix sent to session 0's sink, in
+    // its own channel count (logged once), to compare against what the host plays.
+    if (session_id == 0) {
+        static std::FILE* const dump = [] {
+            const char* const path = std::getenv("EDEN_AUDIO_DUMP");
+            return path ? std::fopen(path, "wb") : nullptr;
+        }();
+        static u32 dump_channels = 0;
+        if (dump) {
+            if (dump_channels != input_count) {
+                dump_channels = input_count;
+                LOG_INFO(Audio, "Audio dump: {} channels, 48000 Hz, s16le", input_count);
+            }
+            std::fwrite(samples.data(), sizeof(s16), out_buffer.frames * input_count, dump);
         }
     }
 

@@ -20,7 +20,6 @@
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/service/nvdrv/nvdata.h"
-#include "core/kledd_shot_probe.h"
 #include "core/perf_stats.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/control/channel_state.h"
@@ -140,9 +139,13 @@ struct GPU::Impl {
         return current_sync_fence.load(std::memory_order_relaxed);
     }
 
-    void WaitForSyncOperation(const u64 fence) {
+    /// Returns false when the request was dropped at shutdown instead of run.
+    bool WaitForSyncOperation(const u64 fence) {
         std::unique_lock lck{sync_request_mutex};
-        sync_request_cv.wait(lck, [this, fence] { return CurrentSyncRequestFence() >= fence; });
+        sync_request_cv.wait(lck, [this, fence] {
+            return CurrentSyncRequestFence() >= fence || sync_requests_dropped;
+        });
+        return CurrentSyncRequestFence() >= fence;
     }
 
     void WaitForIdle() {
@@ -172,8 +175,6 @@ struct GPU::Impl {
 
     void RendererFrameEndNotify() {
         system.GetPerfStats().EndGameFrame();
-        // eden-kledd v2 golden: the MP4 shot probe is not hooked up in the release (this version
-        // froze the client; the fixed one lives on the kledd-prime4-v1-golden-shot-probe lab branch)
     }
 
     /// Performs any additional setup necessary in order to begin GPU emulation.
@@ -186,6 +187,14 @@ struct GPU::Impl {
 
     void NotifyShutdown() {
         gpu_thread.NotifyShutdown();
+        {
+            // The GPU thread is gone: nothing runs the queued requests any more. Drop them
+            // unrun (they may refer to their waiters' stacks) and release the waiters.
+            std::scoped_lock lck{sync_request_mutex};
+            sync_requests_dropped = true;
+            sync_requests.clear();
+        }
+        sync_request_cv.notify_all();
         std::unique_lock lk{sync_mutex};
         shutting_down.store(true, std::memory_order::relaxed);
         sync_cv.notify_all();
@@ -229,24 +238,16 @@ struct GPU::Impl {
     }
 
     /// Notify rasterizer that any caches of the specified region should be invalidated
-    void InvalidateRegion(DAddr addr, u64 size, bool preserve_gpu_writes) {
-        if (Settings::values.nce_invalidation_gpu_readback.GetValue()) {
-            VideoCore::RasterizerInterface* rasterizer = renderer->ReadRasterizer();
-            if (preserve_gpu_writes && rasterizer->MustFlushRegion(addr, size, VideoCommon::CacheType::BufferCache)) {
-                const u64 fence = RequestSyncOperation([rasterizer, addr, size] {
-                    rasterizer->FlushRegion(addr, size, VideoCommon::CacheType::BufferCache);
-                    rasterizer->OnCacheInvalidation(addr, size);
-                });
-                gpu_thread.TickGPU(is_async);
-                WaitForSyncOperation(fence);
-                return;
-            }
-        }
+    void InvalidateRegion(DAddr addr, u64 size) {
         gpu_thread.InvalidateRegion(addr, size);
     }
 
     bool OnCPUWrite(DAddr addr, u64 size) {
         return renderer->ReadRasterizer()->OnCPUWrite(addr, size);
+    }
+
+    bool MustFlushRegion(DAddr addr, u64 size) {
+        return renderer->ReadRasterizer()->MustFlushRegion(addr, size);
     }
 
     /// Notify rasterizer that any caches of the specified region should be flushed and invalidated
@@ -346,6 +347,7 @@ struct GPU::Impl {
     u64 last_sync_fence{};
     std::mutex sync_request_mutex;
     std::condition_variable sync_request_cv;
+    bool sync_requests_dropped{};
 
     const bool is_async;
 
@@ -415,7 +417,30 @@ u64 GPU::CurrentSyncRequestFence() const {
 }
 
 void GPU::WaitForSyncOperation(u64 fence) {
-    return impl->WaitForSyncOperation(fence);
+    void(impl->WaitForSyncOperation(fence));
+}
+
+bool GPU::SupportsVicAcceleration() const {
+    return impl->renderer->ReadRasterizer()->SupportsVicAcceleration();
+}
+
+bool GPU::AccelerateVic(const Host1x::VicGpuJob& job) {
+    bool accelerated = false;
+    const u64 fence = impl->RequestSyncOperation([&] {
+        accelerated = impl->renderer->ReadRasterizer()->AccelerateVic(job);
+    });
+    impl->gpu_thread.TickGPU(impl->is_async);
+    // At shutdown the request is dropped unrun, and the CPU VIC takes the job.
+    return impl->WaitForSyncOperation(fence) && accelerated;
+}
+
+bool GPU::ReadVicSurface(const std::shared_ptr<Host1x::VicGpuState>& state, std::span<u8> bytes, bool raw_slot) {
+    bool read = false;
+    const u64 fence = impl->RequestSyncOperation([&] {
+        read = impl->renderer->ReadRasterizer()->ReadVicSurface(state, bytes, raw_slot);
+    });
+    impl->gpu_thread.TickGPU(impl->is_async);
+    return impl->WaitForSyncOperation(fence) && read;
 }
 
 void GPU::TickWork() {
@@ -533,12 +558,16 @@ void GPU::FlushRegion(DAddr addr, u64 size) {
     impl->FlushRegion(addr, size);
 }
 
-void GPU::InvalidateRegion(DAddr addr, u64 size, bool preserve_gpu_writes) {
-    impl->InvalidateRegion(addr, size, preserve_gpu_writes);
+void GPU::InvalidateRegion(DAddr addr, u64 size) {
+    impl->InvalidateRegion(addr, size);
 }
 
 bool GPU::OnCPUWrite(DAddr addr, u64 size) {
     return impl->OnCPUWrite(addr, size);
+}
+
+bool GPU::MustFlushRegion(DAddr addr, u64 size) {
+    return impl->MustFlushRegion(addr, size);
 }
 
 void GPU::FlushAndInvalidateRegion(DAddr addr, u64 size) {

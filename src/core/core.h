@@ -191,13 +191,12 @@ public:
 
     std::unique_lock<std::mutex> StallApplication();
     void UnstallApplication();
-    /// True while the guest is suspended by StallApplication (waiting for the GPU).
+    /// True while the guest is suspended by StallApplication (waiting for the GPU): emulated
+    /// time stands still, and the emulated audio DSP with it.
     [[nodiscard]] bool IsApplicationStalled() const;
 
-    void NotifyNVDECChannelOpen(u64 process_id);
-    void NotifyNVDECChannelClose(u64 process_id);
+    void SetNVDECActive(bool is_nvdec_active);
     [[nodiscard]] bool GetNVDECActive();
-    [[nodiscard]] bool IsNVDECActiveForProcess(u64 process_id);
 
     /**
      * Initialize the debugger.
@@ -395,11 +394,6 @@ public:
 
     void SetApplicationProcessBuildID(const CurrentBuildProcessID& id);
     [[nodiscard]] const CurrentBuildProcessID& GetApplicationProcessBuildID() const;
-
-    // [Kledd] Where the application's main module was loaded (for the Kledd Memory tool).
-    void SetMainModuleRegion(u64 begin, u64 size);
-    [[nodiscard]] u64 GetMainModuleBegin() const;
-    [[nodiscard]] u64 GetMainModuleSize() const;
 
     /// Register a host thread as an emulated CPU Core.
     void RegisterCoreThread(std::size_t id);

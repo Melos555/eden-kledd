@@ -120,8 +120,14 @@ public:
     void WaitForIdle() override;
     void FragmentBarrier() override;
     void TiledCacheBarrier() override;
+    void TextureDataCacheInvalidated() override;
+    void DescriptorCacheInvalidated(bool sampler) override;
     void FlushCommands() override;
     void TickFrame() override;
+    bool SupportsVicAcceleration() const override { return true; }
+    bool AccelerateVic(const Tegra::Host1x::VicGpuJob& job) override;
+    bool ReadVicSurface(const std::shared_ptr<Tegra::Host1x::VicGpuState>& state,
+                         std::span<u8> bytes, bool raw_slot = false) override;
     bool AccelerateConditionalRendering() override;
     bool HasDrawTransformFeedback() override;
     bool AccelerateSurfaceCopy(const Tegra::Engines::Fermi2D::Surface& src,
@@ -156,6 +162,20 @@ private:
 
     template <typename Func>
     void PrepareDraw(bool is_indexed, Func&&);
+
+    /// A stretch of a draw whose vertices all carry the same texture handle.
+    struct AttributeHandleRun {
+        u32 first;
+        u32 count;
+        u32 handle;
+    };
+
+    /// Splits the current draw wherever the texture handle carried in the vertex data changes.
+    void CollectAttributeHandleRuns(bool is_indexed);
+
+    std::vector<AttributeHandleRun> attribute_handle_runs;
+    GraphicsPipeline* attribute_handle_pipeline{};
+    bool split_attribute_handles{};
 
     void FlushWork();
 
@@ -202,6 +222,15 @@ private:
     const Device& device;
     MemoryAllocator& memory_allocator;
     StateTracker& state_tracker;
+    bool line_width_rescaled{}; ///< whether the last line width set was scaled
+    /// A draw with side effects (storage or global memory writes), transform feedback or a
+    /// compute dispatch was recorded since the last wait for idle that ran.
+    bool gpu_writes_since_idle = true;
+    /// A guest wait-for-idle was skipped (only render target writes since the last one): recorded
+    /// before the next draw or dispatch writing memory through shaders (write after read).
+    bool wait_for_idle_deferred = false;
+    void RecordWaitForIdle();
+    void RecordDeferredWaitForIdle();
     Scheduler& scheduler;
 
     StagingBufferPool staging_pool;

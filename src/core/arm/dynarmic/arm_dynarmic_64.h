@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <future>
 #include <atomic>
 #include <memory>
 #include "common/container/unordered_map.h"
@@ -56,11 +57,33 @@ public:
     void AddTicks(u64 ticks) override;
     u64 GetTicksRemaining() override;
     u64 GetCNTPCT() override;
+    void BlockCompiled(u64 location) override;
     bool CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type);
     void ReturnException(u64 pc, Dynarmic::HaltReason hr);
 
     Dynarmic::CodePage cached_code_page;
     u64 last_code_addr = u64(-1);
+
+    /// Instructions read by the compile in progress, for JitWarmup: a hash of their values and
+    /// their addresses relative to the first one read (the block's PC; code moves from boot to
+    /// boot), and their address range. BlockCompiled keeps them as the last block's.
+    static constexpr u64 FETCH_SEED = 0xcbf29ce484222325;
+    void ResetFetch() noexcept {
+        m_fetch_first = ~u64{0};
+        m_fetch_hash = FETCH_SEED;
+        m_fetch_lo = ~u64{0};
+        m_fetch_hi = 0;
+    }
+    u64 m_fetch_first = ~u64{0};
+    u64 m_fetch_hash = FETCH_SEED;
+    u64 m_fetch_lo = ~u64{0};
+    u64 m_fetch_hi = 0;
+    u64 m_block_hash = 0;
+    u64 m_block_lo = 0;
+    u64 m_block_hi = 0;
+    bool m_block_fetched = false;
+    /// JitWarmup's precompile runs: its compiles aren't recorded.
+    bool m_precompiling = false;
     ArmDynarmic64& m_parent;
     Core::Memory::Memory& m_memory;
     u64 m_tpidrro_el0{};
@@ -111,7 +134,14 @@ private:
     std::optional<DynarmicCallbacks64> m_cb{};
     std::size_t m_core_index{};
 
+public:
+    void StartJitWarmup() override;
+
+private:
+
     std::optional<Dynarmic::A64::Jit> m_jit{};
+    /// Compiles the JIT warm-up list (JitWarmup), started at load; the first run waits for it.
+    std::future<void> m_warmup{};
 
     // SVC callback
     u32 m_svc{};

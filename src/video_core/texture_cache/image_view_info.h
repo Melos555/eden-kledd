@@ -43,6 +43,9 @@ struct ImageViewInfo {
     u8 y_source = static_cast<u8>(SwizzleSource::G);
     u8 z_source = static_cast<u8>(SwizzleSource::B);
     u8 w_source = static_cast<u8>(SwizzleSource::A);
+    /// Surface model: a view of the top-left part of a larger image, of this size
+    /// (width | height << 16); 0 for a view of the whole image.
+    u32 logical_size = 0;
 };
 static_assert(std::has_unique_object_representations_v<ImageViewInfo>);
 

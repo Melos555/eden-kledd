@@ -13,6 +13,7 @@
 #include "common/scratch_buffer.h"
 #include "video_core/cdma_pusher.h"
 #include "video_core/host1x/ffmpeg.h"
+#include "video_core/host1x/vic_gpu.h"
 
 namespace Tegra::Host1x {
 class Host1x;
@@ -114,7 +115,7 @@ struct Offset {
 private:
     u32 offset;
 };
-static_assert(std::is_trivial_v<Offset>, "Offset must be trivial");
+static_assert(std::is_trivially_default_constructible_v<Offset> && std::is_trivially_copyable_v<Offset>, "Offset must be trivial");
 static_assert(sizeof(Offset) == 0x4, "Offset has the wrong size!");
 
 struct PlaneOffsets {
@@ -593,7 +594,23 @@ static_assert(offsetof(VicRegisters, pm_trigger_end) == 0x1114,
               "pm_trigger_end is in the wrong place!");
 static_assert(sizeof(VicRegisters) == 0x1118, "VicRegisters has the wrong size!");
 
-class Vic final : public CDmaPusher {
+class VicSoftware {
+public:
+    void ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets,
+                                    std::shared_ptr<const FFmpeg::Frame> frame, bool planar,
+                                    bool interlaced) noexcept;
+    void ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool top_field) noexcept;
+    void ReadY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar) noexcept;
+    void PackNV12(const OutputSurfaceConfig& config, u8* luma, u8* chroma) const noexcept;
+    static bool NV12UsesEvenChromaRows(u32 width) noexcept;
+    void Blend(const ConfigStruct& config, const SlotStruct& slot, VideoPixelFormat format) noexcept;
+
+protected:
+    Common::ScratchBuffer<Pixel> output_surface;
+    Common::ScratchBuffer<Pixel> slot_surface;
+};
+
+class Vic final : public CDmaPusher, private VicSoftware {
 public:
     enum class Method : u32 {
         Execute = offsetof(VicRegisters, execute),
@@ -612,18 +629,18 @@ public:
 
 private:
     void Execute() noexcept;
-    void Blend(const ConfigStruct& config, const SlotStruct& slot, VideoPixelFormat format) noexcept;
-    void ReadProgressiveY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool interlaced) noexcept;
-    void ReadInterlacedY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar, bool top_field) noexcept;
-    void ReadY8__V8U8_N420(const SlotStruct& slot, std::span<const PlaneOffsets> offsets, std::shared_ptr<const FFmpeg::Frame> frame, bool planar) noexcept;
+    bool RestoreSoftwareSurface();
+    bool RestoreSoftwareSlot();
     void WriteY8__V8U8_N420(const OutputSurfaceConfig& output_surface_config) noexcept;
     void WriteABGR(const OutputSurfaceConfig& output_surface_config, VideoPixelFormat format) noexcept;
 
     VicRegisters regs{};
+    std::optional<ConfigStruct> gpu_reference_config;
+    std::shared_ptr<VicGpuState> gpu_state = std::make_shared<VicGpuState>();
+    size_t gpu_surface_pixels{};
+    size_t gpu_slot_pixels{};
 
     Common::ScratchBuffer<u8> swizzle_scratch;
-    Common::ScratchBuffer<Tegra::Host1x::Pixel> output_surface;
-    Common::ScratchBuffer<Tegra::Host1x::Pixel> slot_surface;
     Common::ScratchBuffer<u8> luma_scratch;
     Common::ScratchBuffer<u8> chroma_scratch;
 

@@ -23,10 +23,13 @@ namespace Service::FileSystem {
 
 class IFile;
 class IDirectory;
+class RomFsReadHints;
 
 class IFileSystem final : public ServiceFramework<IFileSystem> {
 public:
-    explicit IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_);
+    /// hints: for the game's RomFS (RomFsReadHints), else nullptr.
+    explicit IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
+                         std::shared_ptr<RomFsReadHints> hints_ = nullptr);
 
     Result CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path, s32 option,
                       s64 size);
@@ -60,6 +63,7 @@ public:
 private:
     std::unique_ptr<FileSys::Fsa::IFileSystem> backend;
     SizeGetter size_getter;
+    std::shared_ptr<RomFsReadHints> hints;
 };
 
 } // namespace Service::FileSystem

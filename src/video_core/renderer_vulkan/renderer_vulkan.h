@@ -73,6 +73,7 @@ private:
                               const Layout::FramebufferLayout& layout, VkFormat format,
                               VkDeviceSize buffer_size);
     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
+    void DumpFrame(std::span<const Tegra::FramebufferConfig> framebuffers);
     void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
 
     std::vector<Tegra::FramebufferConfig> applet_capture_layers;
@@ -84,6 +85,8 @@ private:
     std::shared_ptr<Common::DynamicLibrary> library;
     vk::InstanceDispatch dld;
 
+    /// The instance extensions enabled when the instance was created (filled by its creation).
+    std::vector<std::string> instance_extensions;
     // Keep original handles for compatibility with existing code
     vk::Instance instance;
 
@@ -107,6 +110,9 @@ private:
     std::optional<TurboMode> turbo_mode;
 
     Frame applet_frame;
+
+    /// Offers the device to FFmpeg for decoding video where GPU VIC samples it.
+    void PublishVideoDevice();
 };
 
 } // namespace Vulkan

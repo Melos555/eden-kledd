@@ -7,6 +7,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -113,6 +114,10 @@ namespace Vulkan {
 
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
 
+        /// A buffer in host-coherent memory where the allowed memory types have one (else as
+        /// CreateBuffer: the caller checks IsHostCoherent()).
+        vk::Buffer CreateCoherentBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const;
+
         vk::Buffer CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage,
                                 VkDeviceSize min_alignment) const;
 
@@ -130,6 +135,10 @@ namespace Vulkan {
         MemoryCommit Commit(const vk::Buffer &buffer, MemoryUsage usage);
 
     private:
+        std::optional<vk::Buffer> CreateBufferRequiring(const VkBufferCreateInfo &ci,
+                                                        MemoryUsage usage,
+                                                        VkMemoryPropertyFlags required) const;
+
         static bool IsAutoUsage(VmaMemoryUsage u) noexcept {
             switch (u) {
                 case VMA_MEMORY_USAGE_AUTO:

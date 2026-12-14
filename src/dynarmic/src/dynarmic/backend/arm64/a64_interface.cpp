@@ -62,6 +62,11 @@ struct Jit::Impl final {
         HaltExecution(HaltReason::CacheInvalidation);
     }
 
+    void CompileBlock(std::uint64_t location) {
+        ASSERT(!is_executing);
+        current_address_space.GetOrEmit(IR::LocationDescriptor{location});
+    }
+
     void Reset() {
         current_state = {};
     }
@@ -195,6 +200,10 @@ HaltReason Jit::Step() {
 
 void Jit::ClearCache() {
     impl->ClearCache();
+}
+
+void Jit::CompileBlock(std::uint64_t location) {
+    impl->CompileBlock(location);
 }
 
 void Jit::InvalidateCacheRange(std::uint64_t start_address, std::size_t length) {

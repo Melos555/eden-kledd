@@ -6,6 +6,8 @@
 
 #include "common/container/unordered_map.h"
 
+#include <array>
+
 #include <boost/container/static_vector.hpp>
 
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
@@ -148,9 +150,12 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
     for (size_t index = 0; index < key.color_formats.size(); ++index) {
         const PixelFormat format{key.color_formats[index]};
         const bool is_valid{format != PixelFormat::Invalid};
+        const bool feedback{is_valid && (key.color_feedback_mask & (1u << index)) != 0};
+        const VkImageLayout layout{feedback ? VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+                                            : VK_IMAGE_LAYOUT_GENERAL};
         references[index] = VkAttachmentReference{
             .attachment = is_valid ? num_colors : VK_ATTACHMENT_UNUSED,
-            .layout = VK_IMAGE_LAYOUT_GENERAL,
+            .layout = layout,
         };
         if (is_valid) {
             const VkAttachmentLoadOp load_op = (key.color_clear_mask & (1u << index)) != 0
@@ -159,8 +164,11 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             const VkAttachmentStoreOp store_op = (key.color_discard_mask & (1u << index)) != 0
                                                      ? VK_ATTACHMENT_STORE_OP_DONT_CARE
                                                      : VK_ATTACHMENT_STORE_OP_STORE;
-            descriptions.push_back(
-                AttachmentDescription(*device, format, key.samples, load_op, store_op));
+            VkAttachmentDescription description =
+                AttachmentDescription(*device, format, key.samples, load_op, store_op);
+            description.initialLayout = layout;
+            description.finalLayout = layout;
+            descriptions.push_back(description);
             num_attachments = static_cast<u32>(index + 1);
             ++num_colors;
         }
@@ -241,6 +249,22 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
             .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT
     };
+    // Transform feedback resumed inside a render pass reads the byte counters an earlier end
+    // wrote, behind a counter barrier (the query cache's FlushBeginTFB). A barrier inside a render
+    // pass must match a self-dependency of its subpass, or it is invalid and the counter write
+    // isn't reliably ordered before the read (an effect drawn with a stale vertex count).
+    const bool has_tfb = device->IsExtTransformFeedbackSupported();
+    const VkSubpassDependency tfb_dependency{
+            .srcSubpass = 0,
+            .dstSubpass = 0,
+            .srcStageMask = VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+            .dstStageMask = VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
+            .srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+            .dstAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT,
+            .dependencyFlags = 0,
+    };
+    const std::array dependencies{dependency, tfb_dependency};
+    const u32 dependency_count = has_tfb ? 2U : 1U;
 
     if (device->IsKhrCreateRenderPass2Supported()) {
         boost::container::static_vector<VkAttachmentDescription2, MAX_ATTACHMENTS> descriptions2;
@@ -299,18 +323,22 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             .preserveAttachmentCount = 0,
             .pPreserveAttachments = nullptr,
         };
-        const VkSubpassDependency2 dependency2{
-            .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
-            .pNext = nullptr,
-            .srcSubpass = dependency.srcSubpass,
-            .dstSubpass = dependency.dstSubpass,
-            .srcStageMask = dependency.srcStageMask,
-            .dstStageMask = dependency.dstStageMask,
-            .srcAccessMask = dependency.srcAccessMask,
-            .dstAccessMask = dependency.dstAccessMask,
-            .dependencyFlags = dependency.dependencyFlags,
-            .viewOffset = 0,
-        };
+        std::array<VkSubpassDependency2, 2> dependencies2{};
+        for (u32 i = 0; i < dependency_count; ++i) {
+            const VkSubpassDependency& dep = dependencies[i];
+            dependencies2[i] = VkSubpassDependency2{
+                .sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2,
+                .pNext = nullptr,
+                .srcSubpass = dep.srcSubpass,
+                .dstSubpass = dep.dstSubpass,
+                .srcStageMask = dep.srcStageMask,
+                .dstStageMask = dep.dstStageMask,
+                .srcAccessMask = dep.srcAccessMask,
+                .dstAccessMask = dep.dstAccessMask,
+                .dependencyFlags = dep.dependencyFlags,
+                .viewOffset = 0,
+            };
+        }
         pair->second = device->GetLogical().CreateRenderPass2({
             .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2,
             .pNext = nullptr,
@@ -319,8 +347,8 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
             .pAttachments = descriptions2.empty() ? nullptr : descriptions2.data(),
             .subpassCount = 1,
             .pSubpasses = &subpass2,
-            .dependencyCount = 1,
-            .pDependencies = &dependency2,
+            .dependencyCount = dependency_count,
+            .pDependencies = dependencies2.data(),
             .correlatedViewMaskCount = 0,
             .pCorrelatedViewMasks = nullptr,
         });
@@ -335,8 +363,8 @@ VkRenderPass RenderPassCache::Get(const RenderPassKey& key) {
         .pAttachments = descriptions.empty() ? nullptr : descriptions.data(),
         .subpassCount = 1,
         .pSubpasses = &subpass,
-        .dependencyCount = 1,
-        .pDependencies = &dependency,
+        .dependencyCount = dependency_count,
+        .pDependencies = dependencies.data(),
     });
     return *pair->second;
 }

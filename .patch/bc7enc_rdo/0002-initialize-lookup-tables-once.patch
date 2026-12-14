@@ -1,0 +1,27 @@
+--- a/rdo_bc_encoder.cpp
++++ b/rdo_bc_encoder.cpp
+@@ -1,3 +1,4 @@
++#include <mutex>
+ // rdo_bc_encoder.cpp
+ #include "rdo_bc_encoder.h"
+ 
+@@ -254,11 +255,16 @@
+ 
+ 	void rdo_bc_encoder::init_encoders()
+ 	{
+-		rgbcx::init(m_params.m_bc1_mode);
+-		bc7enc_compress_block_init();
++		// Eden: the lookup tables are shared by all encoder instances, which can run on several
++		// threads at once, so they are initialized once.
++		static std::once_flag once;
++		std::call_once(once, [&] {
++			rgbcx::init(m_params.m_bc1_mode);
++			bc7enc_compress_block_init();
+ #if SUPPORT_BC7E
+-		ispc::bc7e_compress_block_init();
++			ispc::bc7e_compress_block_init();
+ #endif
++		});
+ 	}
+ 
+ 	bool rdo_bc_encoder::init_encoder_params()

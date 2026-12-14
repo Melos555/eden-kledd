@@ -15,6 +15,10 @@ option(DYNARMIC_TESTS "Build tests" ${BUILD_TESTING})
 # some of its variables, which is only possible in 3.13+
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
 
+# None of our externals have modules (yet)
+# Jacinth does, but that is defined in src so it inherits compiler flags
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
 # Disable tests/tools in all externals supporting the standard option name
 set(BUILD_TESTING OFF)
 
@@ -41,17 +45,17 @@ if (NOT TARGET enet::enet)
 endif()
 
 # stb
-add_library(stb stb/stb_dxt.cpp bc7enc/bc7enc.cpp)
-target_include_directories(stb PUBLIC ./stb ./bc7enc)
+add_library(stb stb/stb_dxt.cpp)
+target_include_directories(stb PUBLIC ./stb)
 
 if (NOT TARGET stb::headers)
     add_library(stb::headers ALIAS stb)
 endif()
 
 AddJsonPackage(NAME zbic DOWNLOAD_ONLY)
-set(ZBIC_INCLUDE_DIR
-    "${zbic_SOURCE_DIR}/src"
-    PARENT_SCOPE)
+add_library(zbic INTERFACE)
+target_include_directories(zbic INTERFACE ${zbic_SOURCE_DIR}/src)
+add_library(zbic::zbic ALIAS zbic)
 
 # ItaniumDemangle (Windows only)
 if (WIN32 AND NOT TARGET LLVM::Demangle)
@@ -62,12 +66,6 @@ if (WIN32 AND NOT TARGET LLVM::Demangle)
     endif()
     add_library(LLVM::Demangle ALIAS demangle)
 endif()
-
-# httplib
-if (IOS)
-    set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF)
-endif()
-AddJsonPackage(httplib)
 
 if (YUZU_STATIC_ROOM)
     return()
@@ -303,6 +301,19 @@ target_include_directories(tz PUBLIC ./tz)
 
 add_library(bc_decoder bc_decoder/bc_decoder.cpp)
 target_include_directories(bc_decoder PUBLIC ./bc_decoder)
+
+# xxHash (XXH3 content hashes for the BCn cache), used header only (XXH_INLINE_ALL)
+AddJsonPackage(NAME xxhash DOWNLOAD_ONLY)
+if (xxHash_ADDED)
+    add_library(xxhash INTERFACE)
+    target_include_directories(xxhash INTERFACE ${xxHash_SOURCE_DIR})
+    add_library(xxHash::xxhash ALIAS xxhash)
+endif()
+
+# bc7enc_rdo (BCn encoders for the BCn cache): its own project builds a command-line tool, so only
+# its sources are fetched and built here
+AddJsonPackage(NAME bc7enc_rdo DOWNLOAD_ONLY)
+add_subdirectory(bc7enc_rdo)
 
 if (NOT TARGET RenderDoc::API)
     add_library(renderdoc INTERFACE)

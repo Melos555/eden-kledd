@@ -53,15 +53,21 @@ VK_DEFINE_HANDLE(VmaAllocator)
 
 // Define all features which may be used by the implementation and require an extension here.
 #define FOR_EACH_VK_FEATURE_EXT(FEATURE)                                                           \
+    FEATURE(EXT, AttachmentFeedbackLoopDynamicState, ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE,       \
+            attachment_feedback_loop_dynamic_state)                                                \
+    FEATURE(EXT, AttachmentFeedbackLoopLayout, ATTACHMENT_FEEDBACK_LOOP_LAYOUT,                    \
+            attachment_feedback_loop_layout)                                                       \
     FEATURE(EXT, BorderColorSwizzle, BORDER_COLOR_SWIZZLE, border_color_swizzle)                   \
     FEATURE(EXT, ColorWriteEnable, COLOR_WRITE_ENABLE, color_write_enable)                         \
     FEATURE(EXT, CustomBorderColor, CUSTOM_BORDER_COLOR, custom_border_color)                      \
     FEATURE(EXT, DepthBiasControl, DEPTH_BIAS_CONTROL, depth_bias_control)                         \
     FEATURE(EXT, DepthClipControl, DEPTH_CLIP_CONTROL, depth_clip_control)                         \
+    FEATURE(EXT, DepthClipEnable, DEPTH_CLIP_ENABLE, depth_clip_enable)                            \
     FEATURE(EXT, DescriptorBuffer, DESCRIPTOR_BUFFER, descriptor_buffer)                           \
     FEATURE(EXT, ExtendedDynamicState, EXTENDED_DYNAMIC_STATE, extended_dynamic_state)             \
     FEATURE(EXT, ExtendedDynamicState2, EXTENDED_DYNAMIC_STATE_2, extended_dynamic_state2)         \
     FEATURE(EXT, ExtendedDynamicState3, EXTENDED_DYNAMIC_STATE_3, extended_dynamic_state3)         \
+    FEATURE(EXT, GraphicsPipelineLibrary, GRAPHICS_PIPELINE_LIBRARY, graphics_pipeline_library)    \
     FEATURE(EXT, 4444Formats, 4444_FORMATS, format_a4b4g4r4)                                       \
     FEATURE(EXT, IndexTypeUint8, INDEX_TYPE_UINT8, index_type_uint8)                               \
     FEATURE(EXT, LineRasterization, LINE_RASTERIZATION, line_rasterization)                        \
@@ -75,7 +81,11 @@ VK_DEFINE_HANDLE(VmaAllocator)
     FEATURE(KHR, Maintenance6, MAINTENANCE_6, maintenance6)                                        \
     FEATURE(KHR, PipelineExecutableProperties, PIPELINE_EXECUTABLE_PROPERTIES,                     \
             pipeline_executable_properties)                                                        \
+    FEATURE(KHR, ShaderMaximalReconvergence, SHADER_MAXIMAL_RECONVERGENCE,                         \
+            shader_maximal_reconvergence)                                                          \
     FEATURE(KHR, ShaderQuadControl, SHADER_QUAD_CONTROL, shader_quad_control)                      \
+    FEATURE(AMD, ShaderEarlyAndLateFragmentTests, SHADER_EARLY_AND_LATE_FRAGMENT_TESTS,            \
+            shader_early_and_late_fragment_tests)                                                  \
     FEATURE(KHR, WorkgroupMemoryExplicitLayout, WORKGROUP_MEMORY_EXPLICIT_LAYOUT,                  \
             workgroup_memory_explicit_layout)
 
@@ -87,6 +97,10 @@ VK_DEFINE_HANDLE(VmaAllocator)
     EXTENSION(EXT, CONSERVATIVE_RASTERIZATION, conservative_rasterization)                         \
     EXTENSION(EXT, DEPTH_RANGE_UNRESTRICTED, depth_range_unrestricted)                             \
     EXTENSION(EXT, MEMORY_BUDGET, memory_budget)                                                   \
+    EXTENSION(EXT, EXTERNAL_MEMORY_DMA_BUF, external_memory_dma_buf)                               \
+    EXTENSION(EXT, IMAGE_DRM_FORMAT_MODIFIER, image_drm_format_modifier)                             \
+    EXTENSION(EXT, QUEUE_FAMILY_FOREIGN, queue_family_foreign)                                       \
+    EXTENSION(KHR, EXTERNAL_MEMORY_FD, external_memory_fd)                                           \
     EXTENSION(EXT, ROBUSTNESS_2, robustness_2)                                                     \
     EXTENSION(EXT, SAMPLER_FILTER_MINMAX, sampler_filter_minmax)                                   \
     EXTENSION(EXT, SHADER_STENCIL_EXPORT, shader_stencil_export)                                   \
@@ -97,6 +111,7 @@ VK_DEFINE_HANDLE(VmaAllocator)
     EXTENSION(KHR, DEPTH_STENCIL_RESOLVE, depth_stencil_resolve)                                   \
     EXTENSION(KHR, DRAW_INDIRECT_COUNT, draw_indirect_count)                                       \
     EXTENSION(KHR, DRIVER_PROPERTIES, driver_properties)                                           \
+    EXTENSION(KHR, PIPELINE_LIBRARY, pipeline_library)                                             \
     EXTENSION(KHR, PUSH_DESCRIPTOR, push_descriptor)                                               \
     EXTENSION(KHR, SAMPLER_MIRROR_CLAMP_TO_EDGE, sampler_mirror_clamp_to_edge)                     \
     EXTENSION(KHR, SHADER_FLOAT_CONTROLS, shader_float_controls)                                   \
@@ -273,6 +288,28 @@ public:
         return physical;
     }
 
+    VkInstance GetInstance() const {
+        return instance;
+    }
+
+    const std::set<std::string, std::less<>>& GetLoadedExtensions() const {
+        return loaded_extensions;
+    }
+
+    /// The features the logical device was created with, as the chain passed to vkCreateDevice.
+    const VkPhysicalDeviceFeatures2& GetEnabledFeatures() const {
+        return features2;
+    }
+
+    /// Queue family created for Vulkan video decoding, if it was enabled.
+    std::optional<u32> GetVideoDecodeFamily() const {
+        return video_decode_family;
+    }
+
+    VkVideoCodecOperationFlagsKHR GetVideoDecodeOperations() const {
+        return video_decode_operations;
+    }
+
     VkPipelineCache StaticPipelineCache() const noexcept {
         return *static_pipeline_cache;
     }
@@ -290,6 +327,10 @@ public:
     /// Returns main graphics queue family index.
     u32 GetGraphicsFamily() const {
         return graphics_family;
+    }
+    bool CanImportVideoDmaBuf() const {
+        return extensions.external_memory_fd && extensions.external_memory_dma_buf &&
+               extensions.image_drm_format_modifier && extensions.queue_family_foreign;
     }
 
     /// Returns main present queue family index.
@@ -362,6 +403,13 @@ public:
         return properties.properties.limits.minUniformBufferOffsetAlignment;
     }
 
+    /// Nanoseconds per timestamp tick; 0 when graphics and compute queues have no timestamps.
+    float GetTimestampPeriod() const {
+        return properties.properties.limits.timestampComputeAndGraphics
+                   ? properties.properties.limits.timestampPeriod
+                   : 0.0f;
+    }
+
     /// Returns storage alignment requirement.
     VkDeviceSize GetStorageBufferAlignment() const {
         return properties.properties.limits.minStorageBufferOffsetAlignment;
@@ -385,6 +433,7 @@ public:
 #define FN_MAX_LIMIT_LIST \
     FN_MAX_LIMIT_ELEM(ComputeSharedMemorySize) \
     FN_MAX_LIMIT_ELEM(PerStageDescriptorSampledImages) \
+    FN_MAX_LIMIT_ELEM(PerStageDescriptorSamplers) \
     FN_MAX_LIMIT_ELEM(PerStageResources) \
     FN_MAX_LIMIT_ELEM(DescriptorSetSamplers) \
     FN_MAX_LIMIT_ELEM(DescriptorSetUniformBuffers) \
@@ -412,6 +461,11 @@ FN_MAX_LIMIT_LIST
     /// Returns true if BCn is natively supported.
     bool IsOptimalBcnSupported() const {
         return features.features.textureCompressionBC;
+    }
+
+    /// Whether line widths other than 1 are allowed (some MoltenVK devices lack them).
+    bool IsWideLinesSupported() const {
+        return features.features.wideLines;
     }
 
     /// Returns true if ETC2 is natively supported.
@@ -621,6 +675,12 @@ FN_MAX_LIMIT_LIST
                features.features.shaderInt16;
     }
 
+    /// Returns true if the device supports VK_AMD_shader_early_and_late_fragment_tests.
+    bool IsAmdShaderEarlyAndLateFragmentTestsSupported() const {
+        return extensions.shader_early_and_late_fragment_tests &&
+               features.shader_early_and_late_fragment_tests.shaderEarlyAndLateFragmentTests;
+    }
+
     /// Returns true if the device supports VK_KHR_shader_quad_control.
     bool IsKhrShaderQuadControlSupported() const {
         return extensions.shader_quad_control && features.shader_quad_control.shaderQuadControl;
@@ -697,6 +757,10 @@ FN_MAX_LIMIT_LIST
     /// Returns true if the device supports VK_EXT_depth_clip_control.
     bool IsExtDepthClipControlSupported() const {
         return extensions.depth_clip_control;
+    }
+
+    bool IsExtDepthClipEnableSupported() const {
+        return extensions.depth_clip_enable;
     }
 
     /// Returns true if the device supports VK_EXT_depth_bias_control.
@@ -867,6 +931,28 @@ FN_MAX_LIMIT_LIST
         return dynamic_state3_alpha_to_one;
     }
 
+    /// Returns true if color attachments can be sampled while rendered, with
+    /// VK_EXT_attachment_feedback_loop_layout.
+    bool IsAttachmentFeedbackLoopSupported() const {
+        return extensions.attachment_feedback_loop_layout;
+    }
+
+    /// Returns true if draws enable the feedback loop as dynamic state
+    /// (VK_EXT_attachment_feedback_loop_dynamic_state); otherwise graphics pipelines are created
+    /// with it enabled for color (AttachmentFeedbackLoopPipelineFlags).
+    bool IsAttachmentFeedbackLoopDynamicStateSupported() const {
+        return extensions.attachment_feedback_loop_layout &&
+               extensions.attachment_feedback_loop_dynamic_state;
+    }
+
+    /// Create flags of graphics pipelines (and their fragment output libraries) for feedback
+    /// loops without the dynamic state: every pipeline may then sample a color target it renders.
+    VkPipelineCreateFlags AttachmentFeedbackLoopPipelineFlags() const {
+        return IsAttachmentFeedbackLoopSupported() && !IsAttachmentFeedbackLoopDynamicStateSupported()
+                   ? VK_PIPELINE_CREATE_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT
+                   : 0;
+    }
+
     /// Returns true if the device supports VK_EXT_vertex_input_dynamic_state.
     bool IsExtVertexInputDynamicStateSupported() const {
         return extensions.vertex_input_dynamic_state;
@@ -880,6 +966,13 @@ FN_MAX_LIMIT_LIST
     /// Returns true if the device supports VK_EXT_conservative_rasterization.
     bool IsExtConservativeRasterizationSupported() const {
         return extensions.conservative_rasterization;
+    }
+
+    /// Returns true if pipelines built while playing link graphics pipeline libraries
+    /// (EDEN_PIPELINE_LIBRARIES, VK_EXT_graphics_pipeline_library with fast linking).
+    bool IsGraphicsPipelineLibrarySupported() const {
+        return extensions.graphics_pipeline_library &&
+               properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking;
     }
 
     /// Returns true if the device supports VK_EXT_provoking_vertex.
@@ -922,6 +1015,22 @@ FN_MAX_LIMIT_LIST
     }
 
     /// Returns true if descriptor bindings is partially bound.
+    /// The GPU texture table (EDEN_GPU_TABLE=1): update-after-bind sampled images and samplers,
+    /// unused-while-pending updates, partially bound, non-uniform indexing, and room for
+    /// `sampled_images` images and `samplers` samplers per stage.
+    bool IsGpuTextureTableSupported(u32 sampled_images, u32 samplers) const {
+        const auto& f = features.descriptor_indexing;
+        const auto& p = properties.descriptor_indexing;
+        return gpu_texture_table_requested && f.descriptorBindingSampledImageUpdateAfterBind &&
+               f.descriptorBindingUpdateUnusedWhilePending && f.descriptorBindingPartiallyBound &&
+               f.shaderSampledImageArrayNonUniformIndexing && f.runtimeDescriptorArray &&
+               p.maxPerStageDescriptorUpdateAfterBindSampledImages >= sampled_images &&
+               p.maxDescriptorSetUpdateAfterBindSampledImages >= sampled_images &&
+               p.maxPerStageDescriptorUpdateAfterBindSamplers >= samplers &&
+               p.maxDescriptorSetUpdateAfterBindSamplers >= samplers &&
+               p.maxPerStageUpdateAfterBindResources >= sampled_images + samplers + 1;
+    }
+
     bool IsDescriptorBindingPartiallyBoundSupported() const {
         return features.descriptor_indexing.descriptorBindingPartiallyBound;
     }
@@ -1146,6 +1255,10 @@ private:
     /// Sets up queue families.
     void SetupFamilies(VkSurfaceKHR surface);
 
+    /// Enables the video decode extensions and finds a decode queue family, when GPU VIC wants
+    /// decoded frames on this device.
+    void SetupVideoDecode();
+
     /// Collects information about attached tools.
     void CollectToolingInfo();
 
@@ -1178,6 +1291,11 @@ private:
     u32 graphics_family{};       ///< Main graphics queue family index.
     u32 present_family{};        ///< Main present queue family index.
     bool graphics_family_sparse_binding{};
+    std::optional<u32> video_decode_family;
+    VkVideoCodecOperationFlagsKHR video_decode_operations{};
+#ifdef VK_KHR_video_decode_vp9
+    VkPhysicalDeviceVideoDecodeVP9FeaturesKHR video_decode_vp9_features{};
+#endif
 
     struct Extensions {
 #define EXTENSION(prefix, macro_name, var_name) bool var_name{};
@@ -1218,11 +1336,13 @@ private:
         VkPhysicalDeviceFloatControlsProperties float_controls{};
         VkPhysicalDevicePushDescriptorPropertiesKHR push_descriptor{};
         VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_buffer{};
+        VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT graphics_pipeline_library{};
         VkPhysicalDeviceSubgroupSizeControlProperties subgroup_size_control{};
         VkPhysicalDeviceTransformFeedbackPropertiesEXT transform_feedback{};
         VkPhysicalDeviceMaintenance5PropertiesKHR maintenance5{};
         VkPhysicalDeviceDepthStencilResolveProperties depth_stencil_resolve{};
         VkPhysicalDeviceCustomBorderColorPropertiesEXT custom_border_color{};
+        VkPhysicalDeviceDescriptorIndexingProperties descriptor_indexing{};
 
         VkPhysicalDeviceProperties properties{};
     };
@@ -1230,6 +1350,11 @@ private:
     Extensions extensions{};
     Features features{};
     Properties properties{};
+    bool gpu_texture_table_requested = [] {
+        // On unless EDEN_GPU_TABLE=0 (GpuTextureTable::RequestedMode).
+        const char* const value = std::getenv("EDEN_GPU_TABLE");
+        return value == nullptr || value[0] != '0';
+    }();
 
     VkPhysicalDeviceFeatures2 features2{};
     VkPhysicalDeviceProperties2 properties2{};

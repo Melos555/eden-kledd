@@ -6,22 +6,27 @@
 
 #pragma once
 
+#include <functional>
 #include <span>
 #include <optional>
 #include <mutex>
 #include <deque>
+#include <boost/container/small_vector.hpp>
 
 #include "video_core/texture_cache/texture_cache_base.h"
 
 #include "shader_recompiler/shader_info.h"
+#include "video_core/renderer_vulkan/vk_feedback_targets.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
+#include "video_core/renderer_vulkan/vk_vic_import.h"
+#include "video_core/renderer_vulkan/vk_gpu_texture_table.h"
+#include "video_core/renderer_vulkan/vk_read_feedback.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
-#include "video_core/delayed_destruction_ring.h"
 
 namespace Settings {
 struct ResolutionScalingInfo;
@@ -41,6 +46,7 @@ class Device;
 class Image;
 class ImageView;
 class Framebuffer;
+class Sampler;
 class RenderPassCache;
 class StagingBufferPool;
 class Scheduler;
@@ -63,7 +69,10 @@ public:
     SparseTilePool(const SparseTilePool&) = delete;
     SparseTilePool& operator=(const SparseTilePool&) = delete;
 
-    [[nodiscard]] std::optional<Tile> Allocate(u32 memory_type);
+    /// With `after`, takes the tile right after it in its allocation when that one is free, so
+    /// neighbouring pages can be bound as one region (one driver call instead of one per page).
+    [[nodiscard]] std::optional<Tile> Allocate(u32 memory_type,
+                                               const std::optional<Tile>& after = std::nullopt);
 
     /// A zero-filled region of at least `tiles` tiles of this memory type, shared (bound
     /// aliased) by every page that has no data of its own. Null when it can't be made.
@@ -99,6 +108,42 @@ private:
     std::vector<ZeroRegionEntry> zero_regions;
 };
 
+/// A sampled descriptor of a draw that might read the draw's own depth-stencil attachment.
+struct AttachmentSample {
+    VkDescriptorImageInfo* descriptor;
+    ImageId image_id;
+    VideoCommon::SubresourceRange range;
+    VkComponentMapping swizzle;
+    VkImageAspectFlags aspect;
+    Shader::TextureType type;
+};
+
+using AttachmentSamples = boost::container::small_vector<AttachmentSample, 4>;
+
+/// A draw's sampled-image descriptor and its image: the descriptors of images rendered in the
+/// feedback loop layout name that layout (GraphicsPipeline::ApplyFeedbackLayouts).
+struct ColorSample {
+    VkDescriptorImageInfo* descriptor;
+    VkImage image;
+};
+
+using ColorSamples = boost::container::small_vector<ColorSample, 16>;
+
+/// What of an image view chooses its sampler variant: the same for every sampler, so views with
+/// equal traits share a GPU texture table sampler class.
+struct SamplerViewTraits {
+    bool supports_anisotropy;
+    bool is_integer;
+    bool supports_minmax;
+    bool requires_border_format;
+    bool is_srgb;
+    /// The view's swizzle when it isn't identity and the device needs border colors swizzled;
+    /// zero otherwise.
+    std::array<VkComponentSwizzle, 4> swizzle;
+
+    bool operator==(const SamplerViewTraits&) const noexcept = default;
+};
+
 class TextureCacheRuntime {
 public:
     explicit TextureCacheRuntime(const Device& device_, Scheduler& scheduler_,
@@ -110,14 +155,17 @@ public:
                                  ComputePassDescriptorQueue& compute_pass_descriptor_queue);
 
     void Finish();
+    bool CanRenderVic(const Image& image) const;
+    using VicInputs = std::vector<std::shared_ptr<VicImportedFrame>>;
+    std::optional<VicInputs> PrepareVicInputs(const Tegra::Host1x::VicGpuJob& job);
+    void RenderVic(std::span<Image*> images, const Tegra::Host1x::VicGpuJob& job, const VicInputs& inputs);
+    bool ReadVicSurface(const std::shared_ptr<Tegra::Host1x::VicGpuState>& state, std::span<u8> bytes, bool raw_slot = false);
 
     StagingBufferRef UploadStagingBuffer(size_t size, bool deferred = false);
 
     StagingBufferRef DownloadStagingBuffer(size_t size, bool deferred = false);
 
     void FreeDeferredStagingBuffer(StagingBufferRef& ref);
-
-    void ReleaseSparseUnswizzleBuffer(Image& image);
 
     void TickFrame();
 
@@ -160,11 +208,26 @@ public:
 
     void AccelerateImageUpload(Image&, const StagingBufferRef&,
                                std::span<const VideoCommon::SwizzleParameters>,
-                               u32 z_src_start, u32 z_image_start, u32 z_count,
-                               std::span<const u8> slice_has_data,
-                               bool image_already_uploaded);
+                               u32 z_start, u32 z_count);
 
-    void SynchronizePendingGpuWrite(Image& image);
+    /// Uploads into a BcnCached image, per level: 0 = zeros (placeholder), 1 = from the cache
+    /// payload (for each layer, every level), 2 = untouched.
+    /// Whether images in this BCn cache format can be created and sampled on this device.
+    bool SupportsBcnFormat(VideoCommon::BcnFormat format) const;
+
+    bool UploadBcn(Image& image, const VideoCommon::BcnCacheEntry& entry,
+                   VideoCommon::BcnPayload* payload, std::span<const u8> sources);
+    ~TextureCacheRuntime();
+
+    /// Called before the images are destroyed at shutdown: sparse images aren't recycled then.
+    void BeginTeardown() noexcept {
+        tearing_down = true;
+    }
+    bool tearing_down = false;
+
+    /// Reads BCn payloads into staging memory in parallel (see BcnFillWorkers).
+    std::unique_ptr<VideoCommon::BcnFillWorkers> bcn_fill;
+    bool bcn_cached_staging = false;
 
     /// Decodes only the given block rows of each level of an ASTC image.
     void AccelerateAstcRows(Image& image, const StagingBufferRef& map,
@@ -176,6 +239,14 @@ public:
     void InsertUploadMemoryBarrier() {}
 
     void TransitionImageLayout(Image& image);
+
+    /// The scheduler's current tick: work recorded now is submitted with it (TextureCache's
+    /// ImageBase::write_submission).
+    [[nodiscard]] u64 CurrentSubmission() const noexcept;
+
+    /// TextureCache::DownloadMemory: Image::DownloadApart.
+    bool DownloadApart(Image& image, const StagingBufferRef& map,
+                       std::span<const VideoCommon::BufferImageCopy> copies);
 
     bool HasBrokenTextureViewFormats() const noexcept {
         // No known Vulkan driver has broken image views
@@ -205,17 +276,33 @@ public:
 
     [[nodiscard]] const ResolveShadow* GetValidResolveShadow(VkImage msaa_image) const;
 
+    /// Multisampled stand-in for a single-sampled color target rendered with a TIR depth buffer
+    [[nodiscard]] VkImageView GetOrCreateTirColorScratch(VkImage color_image, VkFormat format,
+                                                         VkExtent2D extent, u32 layers,
+                                                         VkSampleCountFlagBits samples);
+
     void InvalidateResolveShadow(VkImage msaa_image);
 
     void MarkResolveShadowUpToDate(VkImage msaa_image);
 
     void EraseResolveShadow(VkImage msaa_image);
+    /// Destroys an image and views of it once the GPU has finished the work recorded until now.
+    void RetireImage(vk::Image image, std::vector<vk::ImageView> views);
 
     std::span<const VkFormat> ViewFormats(PixelFormat format) {
         return view_formats[static_cast<std::size_t>(format)];
     }
 
     void BarrierFeedbackLoop();
+
+    /// Copies the sampled subresource of a depth-stencil attachment that the draw also writes,
+    /// returning a view of the copy to sample instead, or a null handle if unsupported.
+    /// render_targets_serial: the texture cache's, identifying the guest's render target setup.
+    [[nodiscard]] VkImageView SnapshotAttachment(Image& image, const AttachmentSample& sample,
+                                                 u64 render_targets_serial);
+
+    /// A depth-stencil image was written other than by drawing: its snapshots are outdated.
+    void NoteDepthStencilWrite();
 
     bool IsFormatDitherable(VideoCore::Surface::PixelFormat format);
     bool IsFormatScalable(VideoCore::Surface::PixelFormat format);
@@ -227,18 +314,153 @@ public:
     MemoryAllocator& memory_allocator;
     StagingBufferPool& staging_buffer_pool;
     SparseTilePool sparse_tiles;
+    /// Surface model, stage 2 (SurfaceLogicalEnabled): single 2D textures may be bound as the
+    /// top-left part of a larger image.
+    bool surface_logical = false;
+    /// Destroyed sparse images, every page bound back to the zero tile and nothing else held,
+    /// for an image with the same guest layout to reuse: binding a large image to zeros takes the
+    /// driver tens of milliseconds (RADV updates its page tables in vkQueueBindSparse).
+    struct RecycledSparseImage {
+        VideoCommon::ImageInfo info;
+        VkImageCreateInfo create_info{};
+        vk::Image image;
+        u32 memory_type = 0;
+        std::optional<SparseTilePool::Tile> zero_tile;
+        u32 zero_box_pages = 1;
+        u64 ready_tick = 0;  ///< The tick of the rebind to zeros
+        u32 unused_frames = 0;
+        bool spare = false;  ///< Made by MakeSparseSpare, never used
+    };
+    std::vector<RecycledSparseImage> recycled_sparse;
+    struct RetiredImage {
+        u64 tick;
+        vk::Image image;
+        std::vector<vk::ImageView> views;
+    };
+    std::vector<RetiredImage> retired_images; ///< RetireImage
+    /// Adds to recycled_sparse; when it is full, the oldest goes first (once the GPU is done with
+    /// its binds to zeros).
+    void AddRecycledSparse(RecycledSparseImage&& image);
+    /// The kind of sparse image a spare is made like: an image of the same kind takes the spare
+    /// instead of binding itself to zeros, which then happens ahead of time.
+    struct SparseSpareRequest {
+        VideoCommon::ImageInfo info;
+        VkImageCreateInfo create_info{};
+        VideoCommon::SparsePageLayout layout;
+        u32 memory_type = 0;
+        std::optional<SparseTilePool::Tile> zero_tile;
+        u32 zero_box_pages = 1;
+        VkImageAspectFlags aspect_mask{};
+    };
+    /// Asks for a spare like an image just created, unless enough of its kind are kept or asked for.
+    void RequestSparseSpare(SparseSpareRequest&& request);
+    /// Makes at most one asked-for spare (one per frame: each costs the driver milliseconds).
+    void MakeSparseSpare();
+    std::deque<SparseSpareRequest> sparse_spare_requests;
+    /// Set by the texture cache while it creates an image the BCn cache can replace.
+    const VideoCommon::BcnCacheEntry* pending_bcn = nullptr;
+    /// Set by the texture cache around creating an image of a surface that draws have sampled
+    /// while it was bound as a color target: created uncompressed (with storage usage).
+    bool pending_uncompressed = false;
     BlitImageHelper& blit_image_helper;
     RenderPassCache& render_pass_cache;
+    DescriptorPool& vic_descriptor_pool;
+    ComputePassDescriptorQueue& vic_descriptor_queue;
+    VicVulkanViewCache vic_view_cache;
+    std::optional<VicPass> vic_pass;
+    /// EDEN_READ_FEEDBACK only.
+    std::optional<ReadFeedback> read_feedback;
+
+    /// GPU texture table (EDEN_GPU_TABLE=1 where supported): slots of the image views and
+    /// samplers resolved by the descriptor tables (TextureCache's GPU table model).
+    std::optional<GpuTextureTable> gpu_table;
+    std::vector<u32> table_view_slots;                 ///< by image view slot index
+    std::unordered_map<u32, u32> table_sampler_bases;  ///< by sampler slot index
+    std::vector<SamplerViewTraits> table_sampler_classes;
+    bool table_verify = false;
+    u64 table_checks = 0, table_mismatches = 0, table_unwritten = 0, table_backfill_writes = 0,
+        table_no_slot = 0;
+    using TableViewLookup = std::function<ImageView&(VideoCommon::ImageViewId)>;
+    using TableSamplerLookup = std::function<Sampler&(VideoCommon::SamplerId)>;
+    /// The view's slot, written for every kind in use; NO_SLOT when none is free.
+    u32 TableAssignView(VideoCommon::ImageViewId id, ImageView& view, ImageView& null_view);
+    void TableReleaseView(VideoCommon::ImageViewId id);
+    void TableWriteView(u32 slot, u32 kind, ImageView& view, ImageView& null_view);
+    /// A kind not seen before: written into every live view slot (before any draw reads it).
+    void TableAddKind(u32 kind, const TableViewLookup& views);
+    /// The sampler slot for the sampler and the view's class. A sampler's slots are written for
+    /// every class when they are allocated, and a new class is written for every live sampler.
+    /// NO_SLOT when slots or classes run out.
+    u32 TableSamplerSlot(VideoCommon::SamplerId id, Sampler& sampler, const ImageView& view,
+                         const TableSamplerLookup& samplers);
+    /// The view's sampler class (a new one is written for every live sampler); NO_SLOT when
+    /// classes run out.
+    u32 TableSamplerClass(const ImageView& view, const TableSamplerLookup& samplers);
+    /// The sampler's first sampler slot (written for every class); NO_SLOT when slots run out.
+    u32 TableSamplerBase(VideoCommon::SamplerId id, Sampler& sampler);
+    /// The slot map entry of a texture header that resolved to `id` (TEXTURE_TABLE_ENTRY_*).
+    u32 TableTextureEntry(VideoCommon::ImageViewId id, ImageView& view, ImageView& null_view,
+                          bool rescaled, const TableSamplerLookup& samplers);
+    void TableReleaseSampler(VideoCommon::SamplerId id);
+    /// Points the channel's texture entry at a snapshot of `view`'s image (SnapshotAttachment)
+    /// in a slot of its own, written for `kinds`, until it is resolved again; false when no
+    /// snapshot or slot could be had.
+    /// Points GPU texture table element `index` of the channel, for this draw, at a slot of
+    /// the same view in the feedback loop layout (its image is rendered in it).
+    bool TableFeedbackLayout(size_t channel, u32 index, ImageView& view,
+                             std::span<const u32> kinds);
+
+    bool TableSnapshot(size_t channel, u32 index, ImageView& view, Image& image,
+                       std::span<const u32> kinds, u64 render_targets_serial);
+    /// Returns finished slots and map blocks; `wait`: after waiting for all submitted work.
+    void CollectTable(bool wait);
+    [[nodiscard]] u64 CurrentTick() const noexcept;
+    /// Render passes ended so far (Scheduler::RenderPassEnds).
+    [[nodiscard]] u64 RenderPassEnds() const noexcept;
+    /// Whether draws may read through the GPU texture table (reads the feedback checks can't see).
+    [[nodiscard]] bool HasTextureTable() const noexcept {
+        return gpu_table.has_value();
+    }
+    /// Whether the GPU has finished the work recorded before `tick`.
+    [[nodiscard]] bool IsTickFree(u64 tick) const noexcept;
+    /// EDEN_GPU_TABLE_VERIFY: an array element written by today's path, compared with the
+    /// table's descriptors for it. A slot the table never wrote is a mismatch.
+    void TableVerify(u32 slot, std::optional<u32> kind, VkImageView image_view, u32 sampler_slot,
+                     VkSampler sampler);
+    /// Once the running game is known: read feedback whenever its textures are exported.
+    void StartReadFeedback();
+    ReadFeedback* GetReadFeedback() noexcept {
+        return read_feedback ? &*read_feedback : nullptr;
+    }
+    std::optional<VicPass> vic_import_pass;
+    vk::Sampler vic_import_sampler;
+    struct PendingVicImport { u64 tick{}; std::shared_ptr<VicImportedFrame> frame; };
+    std::deque<PendingVicImport> pending_vic_imports;
+    struct RetiredVicBuffer {
+        u64 tick{};
+        vk::Buffer buffer;
+    };
+    std::vector<RetiredVicBuffer> retired_vic_buffers;
+    void RetireVicResources();
+    u64 vic_import_count{}, vic_yuv_upload_bytes{}, vic_input_count{};
+    std::string vic_last_import_failure;
+    struct VicSurface {
+        std::weak_ptr<Tegra::Host1x::VicGpuState> owner;
+        vk::Buffer buffer;
+        vk::Buffer slot_buffer;
+        u64 size{}, slot_size{};
+        u64 tick{};
+    };
+    std::unordered_map<const Tegra::Host1x::VicGpuState*, VicSurface> vic_surfaces;
     std::optional<ASTCDecoderPass> astc_decoder_pass;
 
     std::optional<BlockLinearUnswizzle3DPass> bl3d_unswizzle_pass;
+    std::optional<BlockLinearUnswizzle2DBufferPass> bl2d_buffer_unswizzle_pass;
     const Settings::ResolutionScalingInfo& resolution;
     std::array<std::vector<VkFormat>, VideoCore::Surface::MaxPixelFormat> view_formats;
 
     static constexpr size_t indexing_slots = 8 * sizeof(size_t);
     std::array<vk::Buffer, indexing_slots> buffers{};
-
-    VideoCommon::DelayedDestructionRing<vk::Buffer, 8> sentenced_unswizzle_buffers;
     struct MsaaScratchKey {
         VkFormat format;
         VkImageType type;
@@ -262,7 +484,37 @@ public:
 
     std::vector<MsaaScratchImage> msaa_scratch_images;
     ::Common::unordered_map<VkImage, ResolveShadow> resolve_shadows;
+    struct TirColorScratch {
+        vk::Image image;
+        vk::ImageView view;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent2D extent{};
+        u32 layers = 0;
+        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    };
+    ::Common::unordered_map<VkImage, TirColorScratch> tir_color_scratch;
     std::vector<std::pair<u64, ResolveShadow>> pending_resolve_shadows;
+    struct AttachmentSnapshot {
+        vk::Image image;
+        vk::ImageView view;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent2D extent{};
+        u32 level = 0;
+        u32 base_layer = 0;
+        u32 layers = 0;
+        VkImageViewType view_type{};
+        VkImageAspectFlags aspect = 0;
+        VkComponentMapping swizzle{};
+        u64 used_tick = 0;                ///< Last tick that used it (when it can be freed)
+        u32 unused_frames = 0;
+        bool initialized = false;
+        VkImage source = VK_NULL_HANDLE;  ///< Attachment the snapshot was taken from
+        u64 source_id = 0;                ///< Its Image::unique_id
+        u64 render_targets_serial = 0;    ///< The guest render targets at the copy
+        u64 depth_writes = 0;             ///< Scheduler::DepthWrites() at the copy
+        u64 texture_invalidations = 0;    ///< Scheduler::TextureDataCacheInvalidations() then
+    };
+    std::vector<AttachmentSnapshot> attachment_snapshots;
 };
 
 class Framebuffer {
@@ -299,7 +551,8 @@ public:
 
     [[nodiscard]] VkRenderPass RenderPassVariant(u32 color_clear_mask, bool depth_stencil_clear,
                                                  u32 color_discard_mask,
-                                                 bool depth_stencil_discard) const;
+                                                 bool depth_stencil_discard,
+                                                 u32 color_feedback_mask = 0) const;
 
     [[nodiscard]] VkExtent2D RenderArea() const noexcept {
         return render_area;
@@ -354,6 +607,22 @@ public:
     void MarkResolveShadowsUpToDate() const;
 
 private:
+    /// Builds a framebuffer for single-sampled color targets drawn with a multisampled depth
+    /// buffer (target-independent rasterization). Color is rendered into multisampled scratch
+    /// images that resolve into the real targets at the end of the pass.
+    void CreateMixedSamplesFramebuffer(TextureCacheRuntime& runtime,
+                                       std::span<ImageView*, NUM_RT> color_buffers,
+                                       std::span<const VkImageView> attachments,
+                                       RenderPassKey renderpass_key, u32 layers,
+                                       VkExtent2D extent);
+
+    /// Fetches the render pass for the key from the cache and remembers it for variants.
+    void UseRenderPass(TextureCacheRuntime& runtime, const RenderPassKey& renderpass_key);
+
+    /// Creates the Vulkan framebuffer for the current render pass and render area.
+    void CreateVkFramebuffer(TextureCacheRuntime& runtime,
+                             std::span<const VkImageView> attachments, u32 layers);
+
     static constexpr size_t NUM_MEMOIZED_RENDER_PASS_VARIANTS = 8;
 
     vk::Framebuffer framebuffer;
@@ -400,27 +669,39 @@ public:
     void UploadMemory(const StagingBufferRef& map,
                       std::span<const VideoCommon::BufferImageCopy> copies);
 
+    /// Replaces the image contents with its block linear guest data held in a GPU buffer.
+    /// Returns false when the image layout is not supported.
+    bool UploadSwizzledFromBuffer(VkBuffer buffer, VkDeviceSize offset);
+
+    /// Whether UploadSwizzledFromBuffer can take this image's guest data as it is.
+    [[nodiscard]] bool CanUnswizzleOnGpu() const;
+
     void DownloadMemory(VkBuffer buffer, size_t offset,
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
     void DownloadMemory(std::span<VkBuffer> buffers, std::span<size_t> offsets,
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
+    /// Reads the image back in a submission of its own (Scheduler::RunApart), waiting for it;
+    /// false (nothing recorded) for images whose readback needs more than a copy.
+    bool DownloadApart(const StagingBufferRef& map,
+                       std::span<const VideoCommon::BufferImageCopy> copies);
+
     void DownloadMemory(const StagingBufferRef& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
-    /// eden-kledd: true if this image is single-sample D24S8 stored as host D24_UNORM_S8_UINT
-    /// (or D32_SFLOAT_S8_UINT on GPUs without D24S8),
-    /// so depth and stencil can be downloaded to separate buffer regions and merged on the CPU.
-    [[nodiscard]] bool KleddCanSplitDepthStencil() const;
-    /// eden-kledd: true if the host stores this D24S8 image as D32_SFLOAT_S8_UINT (no D24 support)
-    [[nodiscard]] bool KleddDepthIsFloat() const;
-    /// eden-kledd: when non-zero, depth+stencil downloads write stencil (1 byte/texel) at
-    /// buffer offset + kledd_stencil_split + copy.buffer_offset / 4 instead of overlapping depth.
-    size_t kledd_stencil_split = 0;
-    /// eden-kledd: with kledd_stencil_split, copy from the scaled image if the image is rescaled
-    /// (copies are in scaled coordinates) instead of scaling it down first.
-    bool kledd_copy_scaled = false;
+    /// True for single-sample D24S8 images stored as D24_UNORM_S8_UINT, or as
+    /// D32_SFLOAT_S8_UINT on hosts without D24S8. Depth and stencil can then be downloaded
+    /// into separate buffer regions and repacked on the CPU.
+    [[nodiscard]] bool CanSplitDepthStencil() const;
+    /// True if the host stores this D24S8 image as D32_SFLOAT_S8_UINT
+    [[nodiscard]] bool IsDepthFloat() const;
+    /// When non-zero, depth/stencil downloads place stencil (1 byte per texel) at
+    /// buffer offset + stencil_split_offset + copy.buffer_offset / 4 instead of over the depth.
+    size_t stencil_split_offset = 0;
+    /// With stencil_split_offset, copy from the scaled image if the image is rescaled (the
+    /// copies are then in scaled coordinates) instead of scaling it down first.
+    bool copy_from_scaled = false;
 
     void AllocateComputeUnswizzleImage();
 
@@ -442,10 +723,25 @@ public:
     }
 
     VkImageView StorageImageView(s32 level) noexcept;
+    VkImageView VicStorageImageView() noexcept;
 
     bool IsRescaled() const noexcept;
 
     bool ScaleUp(bool ignore = false);
+
+    /// Gives a color render target storage usage, which images get only on demand
+    /// (ImageUsageFlags): replaces its host images with storage-capable copies. Returns true when
+    /// it did, so the caller drops the image's views and framebuffers (as after a rescale).
+    bool AddStorageUsage();
+
+    /// Keeps a color render target that draws sample while rendering it correct: with
+    /// VK_EXT_attachment_feedback_loop_layout, gives it feedback loop usage (it stays compressed;
+    /// passes sampling it use the feedback loop layout), otherwise storage usage (no
+    /// compression). Replaces its host images; returns true when it did, as AddStorageUsage.
+    bool KeepReadableWhileBound();
+
+    /// Whether passes can render the image in the feedback loop layout.
+    [[nodiscard]] bool HasFeedbackLoopUsage() const noexcept;
 
     bool ScaleDown(bool ignore = false);
 
@@ -480,13 +776,17 @@ public:
     void PrepareSparseWrite();
 
     u64 allocation_tick;
+    /// Unique per image ever made (handles can be reused after an image is destroyed).
+    u64 unique_id = 0;
 
     friend class BlockLinearUnswizzle3DPass;
-    friend class BlockLinearUnswizzle2DPass;
-    friend class TextureCacheRuntime;
 
 private:
     bool BlitScaleHelper(bool scale_up);
+
+    /// The bind of one page of the sparse image to this memory.
+    [[nodiscard]] VkSparseImageMemoryBind SparsePageBind(u32 page, VkDeviceMemory memory,
+                                                         VkDeviceSize offset) const;
 
     /// Creates original_image as a sparse resident image when the guest layout and the device
     /// allow it; false leaves it to the regular path.
@@ -494,7 +794,18 @@ private:
 
     /// Submits sparse binds for original_image after the work already submitted, and waits
     /// for them to be in place.
-    void SubmitSparseBinds(std::span<const VkSparseImageMemoryBind> binds);
+    /// after_earlier_work: the binds wait for the work submitted before them (it may use the
+    /// pages). Not needed for an image's first binds, before anything used it.
+    /// Takes a recycled sparse image with this guest layout and host create info, if one is kept.
+    /// Asks the runtime for a spare like this image (a sparse one with a zero tile).
+    void RequestSpare();
+    bool TryReuseSparseImage(const VideoCommon::SparsePageLayout& layout,
+                             const VkImageCreateInfo& create_info);
+
+    /// Returns the binds' tick (0 when the CPU waited for them). Without after_earlier_work they
+    /// still wait for wait_tick, when not 0.
+    u64 SubmitSparseBinds(std::span<const VkSparseImageMemoryBind> binds,
+                          bool after_earlier_work = true, u64 wait_tick = 0);
 
     struct SparseState {
         VideoCommon::SparsePageLayout layout;
@@ -509,6 +820,17 @@ private:
         /// zero-fills its tile instead of rebinding the zero region.
         bool materialized = false;
         bool uploading_pages = false;
+        /// The tick the image was made in, and whether its residency was updated since: its
+        /// first update in that tick comes before any work that uses it.
+        u64 created_tick = 0;
+        bool updated = false;
+        /// A recycled image (TextureCacheRuntime::recycled_sparse): its first binds wait for the
+        /// previous owner's rebind to zeros, which could otherwise overtake them.
+        u64 recycled_after_tick = 0;
+        /// The tick of the image's latest binds.
+        u64 last_bind_tick = 0;
+        /// What the image was created with (pNext cleared), to match images for recycling.
+        VkImageCreateInfo create_info{};
     };
     std::unique_ptr<SparseState> sparse;
 
@@ -523,16 +845,21 @@ private:
     vk::Buffer compute_unswizzle_buffer;
     VkDeviceSize compute_unswizzle_buffer_size = 0;
     bool has_compute_unswizzle_buffer = false;
-    bool compute_unswizzle_buffer_is_zero = false;
-    bool has_pending_gpu_write_sync = false;
 
     void AllocateComputeUnswizzleBuffer(u32 max_slices);
+
+    /// Replaces the host images by copies created with the current usage (storage_forced,
+    /// extra_usage); false (nothing replaced) when the copy lacks `required_usage`.
+    bool ReplaceHostImages(VkImageUsageFlags required_usage);
 
     // Use a pointer to field because it is relative, so that the object can be
     // moved without breaking the reference.
     vk::Image Image::*current_image{};
 
     std::vector<vk::ImageView> storage_image_views;
+    bool storage_forced = false; ///< created, or replaced, with storage usage (AddStorageUsage)
+    VkImageUsageFlags extra_usage = 0; ///< feedback loop usage (KeepReadableWhileBound)
+    vk::ImageView vic_storage_view;
     VkImageAspectFlags aspect_mask = 0;
     bool initialized = false;
 
@@ -602,6 +929,10 @@ public:
         return swizzle_mapping;
     }
 
+    [[nodiscard]] VkImageAspectFlags SampledAspectMask() const noexcept {
+        return sampled_aspect_mask;
+    }
+
     [[nodiscard]] bool HasIdentitySwizzle() const noexcept {
         return has_identity_swizzle;
     }
@@ -639,6 +970,7 @@ private:
     u32 buffer_size = 0;
 
     VkComponentMapping swizzle_mapping{};
+    VkImageAspectFlags sampled_aspect_mask = 0;
 
     bool supports_depth_comparison = false;
     bool requires_border_color_format = false;
@@ -668,6 +1000,9 @@ private:
     size_t held = 0;
 };
 
+/// EDEN_BINDLESS_COST: distinct sampler variant keys and HandleFor calls since the last call.
+[[nodiscard]] std::pair<size_t, u64> TakeSamplerVariantDiag();
+
 class Sampler {
 public:
     explicit Sampler(TextureCacheRuntime&, const Tegra::Texture::TSCEntry&);
@@ -676,9 +1011,20 @@ public:
         return *variants.front().sampler;
     }
 
+    using ViewTraits = SamplerViewTraits;
+    [[nodiscard]] static ViewTraits TraitsOf(const Device& device,
+                                             const ImageView& image_view) noexcept;
+
     [[nodiscard]] VkSampler HandleFor(const ImageView& image_view, bool is_depth);
+    [[nodiscard]] VkSampler HandleFor(const ViewTraits& traits);
+
+    /// Both u and v clamp to the edge (a texture read as part of a larger image needs that).
+    [[nodiscard]] bool ClampsToEdge() const noexcept {
+        return clamps_to_edge;
+    }
 
 private:
+    bool clamps_to_edge = false;
     struct VariantKey {
         bool reduce_anisotropy;
         bool force_nearest;
@@ -701,7 +1047,7 @@ private:
 
     static constexpr size_t MAX_VARIANTS = 32;
 
-    [[nodiscard]] VariantKey MakeKey(const ImageView& image_view, bool is_depth) const noexcept;
+    [[nodiscard]] VariantKey MakeKey(const ViewTraits& traits) const noexcept;
     [[nodiscard]] VkSampler Find(const VariantKey& key) const noexcept;
     VkSampler Emplace(VariantKey key);
 
@@ -742,5 +1088,57 @@ struct TextureCacheParams {
 };
 
 using TextureCache = VideoCommon::TextureCache<TextureCacheParams>;
+
+/// The render pass targets sampled while rendered (TextureCache::FeedbackTargetMask) that are
+/// attachments of the framebuffer, with every target slot of their images. Images rendered
+/// through other attachments (multisampled scratch images of a mixed-samples framebuffer) are
+/// left out: the draws don't write them while sampling them.
+template <class Cache>
+[[nodiscard]] FeedbackTargets MakeFeedbackTargets(Cache& cache, const Framebuffer& framebuffer) {
+    FeedbackTargets targets;
+    const u32 mask = cache.FeedbackTargetMask();
+    if (mask == 0) {
+        return targets;
+    }
+    const auto& attachments = framebuffer.Images();
+    const auto attachments_end = attachments.begin() + framebuffer.NumImages();
+    for (u32 slot = 0; slot < VideoCommon::NUM_RT; ++slot) {
+        if ((mask & (1u << slot)) == 0) {
+            continue;
+        }
+        const VideoCommon::ImageId image_id = cache.RenderTargetImage(slot);
+        if (!image_id) {
+            continue;
+        }
+        const VkImage handle = cache.GetImage(image_id).Handle();
+        if (std::find(attachments.begin(), attachments_end, handle) == attachments_end ||
+            std::find(targets.images.begin(), targets.images.begin() + targets.count, handle) !=
+                targets.images.begin() + targets.count) {
+            continue;
+        }
+        targets.images[targets.count] = handle;
+        targets.ranges[targets.count] = VkImageSubresourceRange{
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = VK_REMAINING_MIP_LEVELS,
+            .baseArrayLayer = 0,
+            .layerCount = VK_REMAINING_ARRAY_LAYERS,
+        };
+        ++targets.count;
+    }
+    // Every slot rendering one of the images is in the feedback loop layout with it.
+    for (u32 slot = 0; slot < VideoCommon::NUM_RT; ++slot) {
+        const VideoCommon::ImageId image_id = cache.RenderTargetImage(slot);
+        if (!image_id) {
+            continue;
+        }
+        const VkImage handle = cache.GetImage(image_id).Handle();
+        if (std::find(targets.images.begin(), targets.images.begin() + targets.count, handle) !=
+            targets.images.begin() + targets.count) {
+            targets.mask |= 1u << slot;
+        }
+    }
+    return targets;
+}
 
 } // namespace Vulkan

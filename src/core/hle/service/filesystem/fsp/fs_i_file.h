@@ -13,12 +13,18 @@
 
 namespace Service::FileSystem {
 
+class RomFsReadHints;
+
 class IFile final : public ServiceFramework<IFile> {
 public:
-    explicit IFile(Core::System& system_, FileSys::VirtualFile file_);
+    /// hints and path: for a file of the game's RomFS (RomFsReadHints), else nullptr.
+    explicit IFile(Core::System& system_, FileSys::VirtualFile file_,
+                   std::shared_ptr<RomFsReadHints> hints_ = nullptr, std::string path_ = {});
 
 private:
     std::unique_ptr<FileSys::Fsa::IFile> backend;
+    std::shared_ptr<RomFsReadHints> hints;
+    std::string path;
 
     Result Read(FileSys::ReadOption option, Out<s64> out_size, s64 offset,
                 const OutBuffer<BufferAttr_HipcMapAlias | BufferAttr_HipcMapTransferAllowsNonSecure>

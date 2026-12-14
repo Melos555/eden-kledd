@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstring>
+#include <atomic>
+#include <cstdlib>
+#include <mutex>
 #include <string_view>
 #include <vector>
 
@@ -14,6 +17,7 @@
 #include "common/settings.h"
 #include "core/memory.h"
 #include "video_core/host1x/ffmpeg.h"
+#include "video_core/host1x/vulkan_video_device.h"
 #include "video_core/memory_manager.h"
 
 extern "C" {
@@ -23,6 +27,10 @@ extern "C" {
 #endif
 
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vulkan.h>
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <libavutil/hwcontext_drm.h>
+#endif
 }
 
 namespace FFmpeg {
@@ -151,23 +159,92 @@ Frame::Frame() {
 }
 
 Frame::~Frame() {
+    av_frame_free(&m_drm_frame);
+    av_frame_free(&m_software_frame);
     av_frame_free(&m_frame);
 }
 
+namespace {
+std::atomic<u64> cpu_frame_downloads{};
+}
+
+u64 Frame::CpuDownloadCount() {
+    return cpu_frame_downloads.load(std::memory_order_relaxed);
+}
+
+AVPixelFormat Frame::GetSoftwareFormat() const {
+    if (m_frame->hw_frames_ctx) {
+        const auto* context = reinterpret_cast<const AVHWFramesContext*>(m_frame->hw_frames_ctx->data);
+        return context->sw_format;
+    }
+    return static_cast<AVPixelFormat>(m_frame->format);
+}
+
+bool Frame::EnsureSoftwareFrame() const {
+    if (!IsHardwareDecoded()) return true;
+    std::scoped_lock lock{m_frame_mutex};
+    if (m_software_frame) return true;
+    if (m_download_failed) return false;
+    AVFrame* frame = av_frame_alloc();
+    if (!frame) return false;
+    frame->format = GetSoftwareFormat();
+    const int result = av_hwframe_transfer_data(frame, m_frame, 0);
+    if (result < 0) {
+        LOG_ERROR(HW_GPU, "Lazy video frame download failed: {}", AVError(result));
+        av_frame_free(&frame);
+        m_download_failed = true;
+        return false;
+    }
+    m_software_frame = frame;
+    const u64 count = ++cpu_frame_downloads;
+    if (count <= 4)
+        LOG_INFO(HW_GPU, "Video CPU download {}: {}x{}", count, m_frame->width, m_frame->height);
+    return true;
+}
+
+AVFrame* Frame::SoftwareFrame() const {
+    if (!EnsureSoftwareFrame()) return nullptr;
+    return IsHardwareDecoded() ? m_software_frame : m_frame;
+}
+
+AVFrame* Frame::GetDrmFrame() const {
+#if defined(__linux__) && !defined(__ANDROID__)
+    if (m_frame->format != AV_PIX_FMT_VAAPI) return nullptr;
+    std::scoped_lock lock{m_frame_mutex};
+    if (m_drm_attempted) return m_drm_frame;
+    m_drm_attempted = true;
+    AVFrame* frame = av_frame_alloc();
+    if (!frame) return nullptr;
+    frame->format = AV_PIX_FMT_DRM_PRIME;
+    const int result = av_hwframe_map(frame, m_frame, AV_HWFRAME_MAP_READ | AV_HWFRAME_MAP_DIRECT);
+    if (result < 0) {
+        LOG_INFO(HW_GPU, "Video DMA-BUF export unavailable: {}", AVError(result));
+        av_frame_free(&frame);
+        return nullptr;
+    }
+    m_drm_frame = frame;
+    return frame;
+#else
+    return nullptr;
+#endif
+}
+
+static AVCodecID GetAVCodec(Tegra::Host1x::NvdecCommon::VideoCodec codec) {
+    switch (codec) {
+    case Tegra::Host1x::NvdecCommon::VideoCodec::H264:
+        return AV_CODEC_ID_H264;
+    case Tegra::Host1x::NvdecCommon::VideoCodec::VP8:
+        return AV_CODEC_ID_VP8;
+    case Tegra::Host1x::NvdecCommon::VideoCodec::VP9:
+        return AV_CODEC_ID_VP9;
+    default:
+        UNIMPLEMENTED_MSG("Unknown codec {}", codec);
+        return AV_CODEC_ID_NONE;
+    }
+}
+
 Decoder::Decoder(Tegra::Host1x::NvdecCommon::VideoCodec codec) {
-    const AVCodecID av_codec = [&] {
-        switch (codec) {
-        case Tegra::Host1x::NvdecCommon::VideoCodec::H264:
-            return AV_CODEC_ID_H264;
-        case Tegra::Host1x::NvdecCommon::VideoCodec::VP8:
-            return AV_CODEC_ID_VP8;
-        case Tegra::Host1x::NvdecCommon::VideoCodec::VP9:
-            return AV_CODEC_ID_VP9;
-        default:
-            UNIMPLEMENTED_MSG("Unknown codec {}", codec);
-            return AV_CODEC_ID_NONE;
-        }
-    }();
+    const AVCodecID av_codec = GetAVCodec(codec);
 
 #if defined(__ANDROID__)
     if (Settings::values.nvdec_emulation.GetValue() == Settings::NvdecEmulation::Gpu) {
@@ -207,6 +284,105 @@ bool Decoder::SupportsDecodingOnDevice(AVPixelFormat* out_pix_fmt, AVHWDeviceTyp
     return false;
 }
 
+namespace {
+std::mutex vulkan_video_device_mutex;
+std::shared_ptr<const VulkanVideoDevice> vulkan_video_device;
+
+bool GpuVicEnabled() {
+    return Settings::values.gpu_video_processing.GetValue();
+}
+
+VkVideoCodecOperationFlagsKHR VulkanDecodeOperation(AVCodecID codec) {
+    switch (codec) {
+    case AV_CODEC_ID_H264:
+        return VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+#ifdef VK_KHR_video_decode_vp9
+    case AV_CODEC_ID_VP9:
+        return VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+#endif
+    default:
+        return 0;
+    }
+}
+} // namespace
+
+void SetVulkanVideoDevice(std::shared_ptr<const VulkanVideoDevice> device) {
+    std::scoped_lock lock{vulkan_video_device_mutex};
+    vulkan_video_device = std::move(device);
+}
+
+std::shared_ptr<const VulkanVideoDevice> GetVulkanVideoDevice() {
+    std::scoped_lock lock{vulkan_video_device_mutex};
+    return vulkan_video_device;
+}
+
+bool HardwareContext::InitializeWithRendererVulkan(const Decoder& decoder) {
+    if (!GpuVicEnabled()) {
+        return false;
+    }
+    auto device = GetVulkanVideoDevice();
+    const VkVideoCodecOperationFlagsKHR operation = VulkanDecodeOperation(decoder.GetCodec()->id);
+    if (!device || !operation || !(device->decode_operations & operation)) {
+        return false;
+    }
+    av_buffer_unref(&m_gpu_decoder);
+    m_gpu_decoder = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+    if (!m_gpu_decoder) {
+        return false;
+    }
+    auto* context = reinterpret_cast<AVHWDeviceContext*>(m_gpu_decoder->data);
+    auto* vulkan = static_cast<AVVulkanDeviceContext*>(context->hwctx);
+    // The queues are the renderer's: FFmpeg submits under the renderer's queue locks. Frames can
+    // outlive this decoder, so the device context itself keeps the description alive.
+    struct Owner {
+        std::shared_ptr<const VulkanVideoDevice> device;
+        std::vector<const char*> instance_extensions;
+        std::vector<const char*> extensions;
+    };
+    auto* owner = new Owner{device, {}, {}};
+    for (const auto& extension : device->instance_extensions) {
+        owner->instance_extensions.push_back(extension.c_str());
+    }
+    for (const auto& extension : device->device_extensions) {
+        owner->extensions.push_back(extension.c_str());
+    }
+    context->user_opaque = owner;
+    context->free = [](AVHWDeviceContext* ctx) { delete static_cast<Owner*>(ctx->user_opaque); };
+    vulkan->get_proc_addr = device->get_instance_proc_addr;
+    vulkan->inst = device->instance;
+    vulkan->phys_dev = device->physical;
+    vulkan->act_dev = device->device;
+    // FFmpeg reads the device's enabled features (and the feature structs chained to them) to
+    // decide what it may use, so it gets the chain the device was created with.
+    vulkan->device_features = *device->enabled_features;
+    vulkan->enabled_inst_extensions = owner->instance_extensions.data();
+    vulkan->nb_enabled_inst_extensions = static_cast<int>(owner->instance_extensions.size());
+    vulkan->enabled_dev_extensions = owner->extensions.data();
+    vulkan->nb_enabled_dev_extensions = static_cast<int>(owner->extensions.size());
+    vulkan->nb_qf = 0;
+    for (const auto& family : device->queue_families) {
+        vulkan->qf[vulkan->nb_qf++] = AVVulkanDeviceQueueFamily{
+            .idx = static_cast<int>(family.index),
+            .num = static_cast<int>(family.count),
+            .flags = static_cast<VkQueueFlagBits>(family.flags),
+            .video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(family.video_operations),
+        };
+    }
+    vulkan->lock_queue = [](AVHWDeviceContext* ctx, uint32_t family, uint32_t index) {
+        static_cast<Owner*>(ctx->user_opaque)->device->lock_queue(family, index);
+    };
+    vulkan->unlock_queue = [](AVHWDeviceContext* ctx, uint32_t family, uint32_t index) {
+        static_cast<Owner*>(ctx->user_opaque)->device->unlock_queue(family, index);
+    };
+    if (const int ret = av_hwdevice_ctx_init(m_gpu_decoder); ret < 0) {
+        LOG_WARNING(HW_GPU, "Vulkan video decoding on the renderer's device failed: {}",
+                    AVError(ret));
+        av_buffer_unref(&m_gpu_decoder);
+        return false;
+    }
+    return true;
+}
+
 std::vector<AVHWDeviceType> HardwareContext::GetSupportedDeviceTypes() {
     std::vector<AVHWDeviceType> types;
     AVHWDeviceType current_device_type = AV_HWDEVICE_TYPE_NONE;
@@ -226,6 +402,12 @@ HardwareContext::~HardwareContext() {
 }
 
 bool HardwareContext::InitializeForDecoder(DecoderContext& decoder_context, const Decoder& decoder) {
+    // Decoding on the renderer's own device leaves the frames where GPU VIC reads them.
+    if (AVPixelFormat hw_pix_fmt; InitializeWithRendererVulkan(decoder) &&
+                                  decoder.SupportsDecodingOnDevice(&hw_pix_fmt, AV_HWDEVICE_TYPE_VULKAN)) {
+        decoder_context.InitializeHardwareDecoder(*this, hw_pix_fmt);
+        return true;
+    }
     const auto supported_types = GetSupportedDeviceTypes();
     for (const auto type : PreferredGpuDecoders) {
         AVPixelFormat hw_pix_fmt;
@@ -345,6 +527,16 @@ std::shared_ptr<Frame> DecoderContext::ReceiveFrame() {
         return {};
     }
 
+    const char* zero_copy = std::getenv("EDEN_VIC_ZERO_COPY");
+    if (intermediate_frame->IsHardwareDecoded() && GpuVicEnabled() &&
+        (!zero_copy || *zero_copy != '0')) {
+        // Decoded on the renderer's device: GPU VIC samples the frame in place.
+        if (intermediate_frame->GetFrame()->format == AV_PIX_FMT_VULKAN) return intermediate_frame;
+        // VAAPI's direct read mapping synchronizes decoding without copying pixel data.
+        // Do this on the decoder thread, before publishing the frame to VIC.
+        if (intermediate_frame->GetDrmFrame()) return intermediate_frame;
+    }
+
     m_final_frame = std::make_shared<Frame>();
     if (m_codec_context->hw_device_ctx) {
         m_final_frame->SetFormat(PreferredGpuFormat);
@@ -352,6 +544,7 @@ std::shared_ptr<Frame> DecoderContext::ReceiveFrame() {
             LOG_ERROR(HW_GPU, "av_hwframe_transfer_data error: {}", AVError(ret));
             return {};
         }
+        ++cpu_frame_downloads;
     } else {
         m_final_frame = std::move(intermediate_frame);
     }

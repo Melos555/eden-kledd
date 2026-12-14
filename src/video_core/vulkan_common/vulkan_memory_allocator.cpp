@@ -237,7 +237,21 @@ vk::Image MemoryAllocator::CreateImage(const VkImageCreateInfo &ci) const
                         device.GetDispatchLoader());
 }
 
+vk::Buffer MemoryAllocator::CreateCoherentBuffer(const VkBufferCreateInfo &ci,
+                                                 MemoryUsage usage) const {
+    // Vulkan guarantees a host-visible, host-coherent memory type; should the allowed types
+    // exclude it, an ordinary allocation (the caller checks IsHostCoherent()).
+    std::optional<vk::Buffer> buffer = CreateBufferRequiring(
+        ci, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    return buffer ? std::move(*buffer) : CreateBuffer(ci, usage);
+}
+
 vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsage usage) const {
+    return *CreateBufferRequiring(ci, usage, 0);
+}
+
+std::optional<vk::Buffer> MemoryAllocator::CreateBufferRequiring(
+    const VkBufferCreateInfo &ci, MemoryUsage usage, VkMemoryPropertyFlags required) const {
     // MESA will do memcpy() if not marked as host cached, so just force mark it for most buffers
     auto const anv_flags = (usage == MemoryUsage::Stream
         && device.GetDriverID() == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
@@ -245,7 +259,7 @@ vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsa
     const VmaAllocationCreateInfo alloc_ci = {
         .flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | MemoryUsageVmaFlags(usage),
         .usage = MemoryUsageVma(usage),
-        .requiredFlags = 0,
+        .requiredFlags = required,
         .preferredFlags = MemoryUsagePreferredVmaFlags(usage) | anv_flags,
         .memoryTypeBits = usage == MemoryUsage::Stream ? 0u : valid_memory_types,
         .pool = VK_NULL_HANDLE,
@@ -258,7 +272,14 @@ vk::Buffer MemoryAllocator::CreateBuffer(const VkBufferCreateInfo &ci, MemoryUsa
     VmaAllocation allocation{};
     VkMemoryPropertyFlags property_flags{};
 
-    vk::Check(vmaCreateBuffer(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info));
+    if (required != 0) {
+        if (vmaCreateBuffer(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info) !=
+            VK_SUCCESS) {
+            return std::nullopt;
+        }
+    } else {
+        vk::Check(vmaCreateBuffer(allocator, &ci, &alloc_ci, &handle, &allocation, &alloc_info));
+    }
     vmaGetAllocationMemoryProperties(allocator, allocation, &property_flags);
 
     // Log GPU memory allocation for buffers

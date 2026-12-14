@@ -8,6 +8,7 @@
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
+#include "core/arm/dynarmic/jit_warmup.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_process.h"
 #include "dynarmic/interface/A64/config.h"
@@ -45,7 +46,15 @@ std::optional<u32> DynarmicCallbacks64::MemoryReadCode(u64 vaddr) {
         m_memory.ReadBlock(aligned_vaddr, &cached_code_page, sizeof(cached_code_page));
         last_code_addr = aligned_vaddr;
     }
-    return cached_code_page.inst[(vaddr & Core::Memory::YUZU_PAGEMASK) / sizeof(u32)];
+    const u32 inst = cached_code_page.inst[(vaddr & Core::Memory::YUZU_PAGEMASK) / sizeof(u32)];
+    constexpr u64 FNV_PRIME = 0x100000001b3;
+    if (m_fetch_first == ~u64{0}) {
+        m_fetch_first = vaddr;
+    }
+    m_fetch_hash = ((m_fetch_hash ^ (vaddr - m_fetch_first)) * FNV_PRIME ^ inst) * FNV_PRIME;
+    m_fetch_lo = (std::min)(m_fetch_lo, vaddr);
+    m_fetch_hi = (std::max)(m_fetch_hi, vaddr);
+    return inst;
 }
 
 void DynarmicCallbacks64::MemoryWrite(Dynarmic::A64::VAddr vaddr, u64 value, std::size_t size) {
@@ -155,6 +164,19 @@ u64 DynarmicCallbacks64::GetTicksRemaining() {
 
 u64 DynarmicCallbacks64::GetCNTPCT() {
     return m_parent.m_system.CoreTiming().GetClockTicks();
+}
+
+void DynarmicCallbacks64::BlockCompiled(u64 location) {
+    m_block_fetched = m_fetch_lo <= m_fetch_hi;
+    m_block_hash = m_fetch_hash;
+    m_block_lo = m_fetch_lo;
+    m_block_hi = m_fetch_hi;
+    ResetFetch();
+    auto& warmup = JitWarmup::Instance();
+    if (!m_precompiling && m_block_fetched && warmup.Active() &&
+        m_process->GetProgramId() == warmup.ProgramId()) {
+        warmup.NoteCompiled(location, m_block_hash);
+    }
 }
 
 bool DynarmicCallbacks64::CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type) {
@@ -348,7 +370,42 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     m_jit.emplace(config);
 }
 
+void ArmDynarmic64::StartJitWarmup() {
+    auto& warmup = JitWarmup::Instance();
+    if (!warmup.Active() || m_cb->m_process->GetProgramId() != warmup.ProgramId()) {
+        return;
+    }
+    // No guest code runs on this JIT until RunThread, which waits for this.
+    m_warmup = std::async(std::launch::async, [this, &warmup] {
+        using Outcome = JitWarmup::Outcome;
+        DynarmicCallbacks64& cb = *m_cb;
+        cb.m_precompiling = true;
+        cb.ResetFetch();
+        warmup.Precompile(m_core_index, [this, &cb](u64 location, u64 hash) {
+            constexpr u64 PC_MASK = (u64{1} << 56) - 1;
+            if (!cb.m_memory.IsValidVirtualAddressRange(location & PC_MASK, sizeof(u32))) {
+                return Outcome::NotMapped;
+            }
+            cb.m_block_fetched = false;
+            m_jit->CompileBlock(location);
+            if (!cb.m_block_fetched || cb.m_block_hash == hash) {
+                return Outcome::Compiled;
+            }
+            // Other instructions than the listed block's (patched or loaded since): dropped
+            // before the core runs, so they compile from the code then.
+            m_jit->InvalidateCacheRange(cb.m_block_lo, cb.m_block_hi + sizeof(u32) - cb.m_block_lo);
+            return Outcome::CodeChanged;
+        });
+        cb.m_precompiling = false;
+        // The code page cached by the precompile may change before the core runs.
+        cb.last_code_addr = u64(-1);
+    });
+}
+
 HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
+    if (m_warmup.valid()) {
+        m_warmup.get();
+    }
     m_jit->ClearExclusiveState();
     return TranslateHaltReason(m_jit->Run());
 }
@@ -444,6 +501,7 @@ void ArmDynarmic64::ClearInstructionCache() {
 }
 
 void ArmDynarmic64::InvalidateCacheRange(u64 addr, std::size_t size) {
+    m_cb->last_code_addr = u64(-1);
     m_jit->InvalidateCacheRange(addr, size);
 }
 

@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <algorithm>
 #include <memory>
 #include <optional>
@@ -17,6 +18,18 @@
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan::vk {
+
+namespace {
+std::atomic<u64> descriptor_object_destructions{0};
+}
+
+void NoteDescriptorObjectDestroyed() noexcept {
+    descriptor_object_destructions.fetch_add(1, std::memory_order_release);
+}
+
+u64 DescriptorObjectDestructions() noexcept {
+    return descriptor_object_destructions.load(std::memory_order_acquire);
+}
 
 namespace {
 
@@ -161,11 +174,13 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkCmdSetStencilOpEXT);
     X(vkCmdSetStencilTestEnableEXT);
     X(vkCmdSetVertexInputEXT);
+    X(vkCmdSetAttachmentFeedbackLoopEnableEXT);
     X(vkCmdSetColorWriteMaskEXT);
     X(vkCmdSetColorWriteEnableEXT);
     X(vkCmdSetColorBlendEnableEXT);
     X(vkCmdSetColorBlendEquationEXT);
     X(vkCmdResetQueryPool);
+    X(vkCmdWriteTimestamp);
     X(vkCmdResolveImage);
     X(vkCreateBuffer);
     X(vkCreateBufferView);
@@ -217,11 +232,13 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkFreeDescriptorSets);
     X(vkFreeMemory);
     X(vkGetBufferMemoryRequirements2);
+    X(vkGetImageMemoryRequirements2);
     X(vkGetDeviceQueue);
     X(vkGetEventStatus);
     X(vkGetFenceStatus);
     X(vkGetPipelineCacheData);
     X(vkGetMemoryFdKHR);
+    X(vkGetMemoryFdPropertiesKHR);
 #ifdef _WIN32
     X(vkGetMemoryWin32HandleKHR);
 #endif
@@ -232,6 +249,7 @@ void Load(VkDevice device, DeviceDispatch& dld) noexcept {
     X(vkMapMemory);
     X(vkQueueBindSparse);
     X(vkQueueSubmit);
+    X(vkQueueWaitIdle);
     X(vkQueueSubmit2);
     X(vkResetFences);
     X(vkResetQueryPool);
@@ -315,7 +333,9 @@ bool Load(VkInstance instance, InstanceDispatch& dld) noexcept {
     X(vkDestroySurfaceKHR);
     X(vkGetPhysicalDeviceFeatures2);
     X(vkGetPhysicalDeviceFormatProperties2);
+    X(vkGetPhysicalDeviceImageFormatProperties2);
     X(vkGetPhysicalDeviceProperties2);
+    X(vkGetPhysicalDeviceQueueFamilyProperties2);
     X(vkGetPhysicalDeviceSurfaceCapabilitiesKHR);
     X(vkGetPhysicalDeviceSurfaceFormatsKHR);
     X(vkGetPhysicalDeviceSurfacePresentModesKHR);
@@ -346,10 +366,12 @@ void Destroy(VkDevice device, const InstanceDispatch& dld) noexcept {
 }
 
 void Destroy(VkDevice device, VkBuffer handle, const DeviceDispatch& dld) noexcept {
+    NoteDescriptorObjectDestroyed();
     dld.vkDestroyBuffer(device, handle, nullptr);
 }
 
 void Destroy(VkDevice device, VkBufferView handle, const DeviceDispatch& dld) noexcept {
+    NoteDescriptorObjectDestroyed();
     dld.vkDestroyBufferView(device, handle, nullptr);
 }
 
@@ -391,6 +413,7 @@ void Destroy(VkDevice device, VkImage handle, const DeviceDispatch& dld) noexcep
 }
 
 void Destroy(VkDevice device, VkImageView handle, const DeviceDispatch& dld) noexcept {
+    NoteDescriptorObjectDestroyed();
     dld.vkDestroyImageView(device, handle, nullptr);
 }
 
@@ -415,6 +438,7 @@ void Destroy(VkDevice device, VkRenderPass handle, const DeviceDispatch& dld) no
 }
 
 void Destroy(VkDevice device, VkSampler handle, const DeviceDispatch& dld) noexcept {
+    NoteDescriptorObjectDestroyed();
     dld.vkDestroySampler(device, handle, nullptr);
 }
 
@@ -544,6 +568,7 @@ void Buffer::SetObjectNameEXT(const char* name) const {
 
 void Buffer::Release() const noexcept {
     if (handle) {
+        NoteDescriptorObjectDestroyed();
         vmaDestroyBuffer(allocator, handle, allocation);
     }
 }

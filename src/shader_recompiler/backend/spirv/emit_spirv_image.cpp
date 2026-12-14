@@ -4,9 +4,10 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <optional>
+
 #include <boost/container/static_vector.hpp>
 
-#include "common/settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
@@ -239,11 +240,186 @@ private:
     spv::ImageOperandsMask mask{};
 };
 
-Id Texture(EmitContext& ctx, IR::TextureInstInfo info, [[maybe_unused]] const IR::Value& index) {
+/// Info::uses_read_feedback: marks the array element as read. A plain store of 1 (every reader
+/// stores the same value), with the index clamped to the array like the descriptor access.
+void NoteArrayRead(EmitContext& ctx, const TextureDefinition& def, Id idx) {
+    if (!Sirit::ValidId(ctx.read_feedback) || ctx.runtime_info.omit_read_feedback_stores) {
+        return;
+    }
+    const Id element{ctx.OpUMin(ctx.U32[1], idx, ctx.Const(def.count - 1))};
+    const Id slot{ctx.OpIAdd(ctx.U32[1], ctx.Const(def.feedback_base), element)};
+    const Id pointer{
+        ctx.OpAccessChain(ctx.read_feedback_pointer, ctx.read_feedback, ctx.u32_zero_value, slot)};
+    // Many invocations store the same value (1) to the same word. Strictly a data race in
+    // Vulkan's memory model, but it can't produce another value. An atomic store was tried
+    // (2026-11-27): RADV crashed building MP4's pipelines right after, so plain stores.
+    ctx.OpStore(pointer, ctx.Const(1U));
+}
+
+/// The element of a texture array an access reads: its index clamped to the draw's limit for
+/// the array, when it has one (TEXTURE_ARRAY_LIMITS_OFFSET).
+Id TextureArrayElement(EmitContext& ctx, const TextureDefinition& def, Id idx) {
+    if (def.clamp_to_count) {
+        idx = ctx.OpUMin(ctx.U32[1], idx, ctx.Const(def.count - 1));
+    }
+    if (def.limit_slot == NO_LIMIT_SLOT) {
+        return idx;
+    }
+    const Id pointer_type{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
+    const Id pointer{ctx.OpAccessChain(pointer_type, ctx.rescaling_push_constants,
+                                       ctx.Const(ctx.texture_array_limits_member_index),
+                                       ctx.Const(def.limit_slot))};
+    return ctx.OpUMin(ctx.U32[1], idx, ctx.OpLoad(ctx.U32[1], pointer));
+}
+
+/// GPU texture table: what an element of a table array reads.
+struct TableElement {
+    Id image;
+    Id sampler;
+    Id entry; ///< its texture entry (TEXTURE_TABLE_ENTRY_*)
+};
+
+Id LoadTableMapWord(EmitContext& ctx, Id word) {
+    const Id pointer{ctx.OpAccessChain(ctx.texture_table_map_pointer, ctx.texture_table_map,
+                                       ctx.u32_zero_value, word)};
+    return ctx.OpLoad(ctx.U32[1], pointer);
+}
+
+/// The handle of an element, as the CPU reads it for a draw: its constant buffer word, masked;
+/// 0 for elements past the end of the constant buffer (the limit word says how many fit).
+Id TableHandle(EmitContext& ctx, const TextureDefinition& def, Id element, Id resolved) {
+    const Id in_range{ctx.OpULessThan(ctx.U1, element, resolved)};
+    // Elements past the end read word 0 instead, which the bound buffer always holds.
+    Id byte_offset{ctx.OpIAdd(ctx.U32[1], ctx.Const(def.cbuf_offset),
+                              ctx.OpIMul(ctx.U32[1], element, ctx.Const(def.stride)))};
+    byte_offset = ctx.OpSelect(ctx.U32[1], in_range, byte_offset, ctx.u32_zero_value);
+    Id raw;
+    if (ctx.profile.support_descriptor_aliasing) {
+        const Id word{ctx.OpShiftRightLogical(ctx.U32[1], byte_offset, ctx.Const(2U))};
+        const Id pointer{ctx.OpAccessChain(ctx.uniform_types.U32, ctx.cbufs[def.cbuf_index].U32,
+                                           ctx.u32_zero_value, word)};
+        raw = ctx.OpLoad(ctx.U32[1], pointer);
+    } else {
+        const Id vector_index{ctx.OpShiftRightLogical(ctx.U32[1], byte_offset, ctx.Const(4U))};
+        const Id pointer{ctx.OpAccessChain(ctx.uniform_types.U32x4,
+                                           ctx.cbufs[def.cbuf_index].U32x4, ctx.u32_zero_value,
+                                           vector_index)};
+        const Id vector{ctx.OpLoad(ctx.U32[4], pointer)};
+        const Id component{ctx.OpBitwiseAnd(
+            ctx.U32[1], ctx.OpShiftRightLogical(ctx.U32[1], byte_offset, ctx.Const(2U)),
+            ctx.Const(3U))};
+        raw = ctx.OpVectorExtractDynamic(ctx.U32[1], vector, component);
+    }
+    raw = ctx.OpBitwiseAnd(ctx.U32[1], raw, ctx.Const(def.mask));
+    return ctx.OpSelect(ctx.U32[1], in_range, raw, ctx.u32_zero_value);
+}
+
+/// An entry of the slot map version: `index` past `limit_word`'s value reads `null_word`.
+Id TableMapEntry(EmitContext& ctx, Id version, Id index, TextureTableMapWord limit_word,
+                 TextureTableMapWord null_word, Id directory) {
+    const Id limit{LoadTableMapWord(ctx, ctx.OpIAdd(ctx.U32[1], version, ctx.Const(
+                                                                           u32{limit_word})))};
+    const Id clamped{ctx.OpUMin(ctx.U32[1], index, limit)};
+    const Id page_index{
+        ctx.OpShiftRightLogical(ctx.U32[1], clamped, ctx.Const(TEXTURE_TABLE_PAGE_SHIFT))};
+    const Id page{LoadTableMapWord(ctx, ctx.OpIAdd(ctx.U32[1], directory, page_index))};
+    const Id in_page{
+        ctx.OpBitwiseAnd(ctx.U32[1], clamped, ctx.Const(TEXTURE_TABLE_PAGE_SIZE - 1))};
+    const Id entry{LoadTableMapWord(ctx, ctx.OpIAdd(ctx.U32[1], page, in_page))};
+    const Id null_entry{
+        LoadTableMapWord(ctx, ctx.OpIAdd(ctx.U32[1], version, ctx.Const(u32{null_word})))};
+    return ctx.OpSelect(ctx.U32[1], ctx.OpUGreaterThan(ctx.U1, index, limit), null_entry, entry);
+}
+
+/// The texture and sampler an element of a table array reads: its handle from the constant
+/// buffer, the header indices in it, their slots in the draw's slot map version, and the
+/// descriptors in those slots.
+TableElement LoadTableElement(EmitContext& ctx, const TextureDefinition& def, Id element,
+                              bool need_sampler) {
+    const Id push_u32{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
+    const Id limit_word{ctx.OpLoad(
+        ctx.U32[1], ctx.OpAccessChain(push_u32, ctx.rescaling_push_constants,
+                                      ctx.Const(ctx.texture_array_limits_member_index),
+                                      ctx.Const(def.limit_slot)))};
+    const Id version{ctx.OpLoad(
+        ctx.U32[1], ctx.OpAccessChain(push_u32, ctx.rescaling_push_constants,
+                                      ctx.Const(ctx.texture_table_map_member_index)))};
+    const Id resolved{
+        ctx.OpBitwiseAnd(ctx.U32[1], limit_word, ctx.Const(~TEXTURE_TABLE_VIA_HEADER_INDEX))};
+    const Id via_header{ctx.OpINotEqual(
+        ctx.U1, ctx.OpBitwiseAnd(ctx.U32[1], limit_word, ctx.Const(TEXTURE_TABLE_VIA_HEADER_INDEX)),
+        ctx.u32_zero_value)};
+    const Id raw{TableHandle(ctx, def, element, resolved)};
+    // Tegra::Texture::TexturePair: the texture header index in bits 0-19 and the sampler's in
+    // bits 20-31, or both the whole handle.
+    const Id texture_index{
+        ctx.OpSelect(ctx.U32[1], via_header, raw, ctx.OpBitwiseAnd(ctx.U32[1], raw,
+                                                                   ctx.Const(0xfffffU)))};
+    const Id texture_directory{
+        ctx.OpIAdd(ctx.U32[1], version, ctx.Const(u32{TEXTURE_TABLE_MAP_TEXTURE_DIRECTORY}))};
+    const Id entry{TableMapEntry(ctx, version, texture_index, TEXTURE_TABLE_MAP_TEXTURE_LIMIT,
+                                 TEXTURE_TABLE_MAP_NULL_TEXTURE, texture_directory)};
+    const Id slot{ctx.OpBitwiseAnd(ctx.U32[1], entry, ctx.Const(TEXTURE_TABLE_ENTRY_SLOT_MASK))};
+    DecorateNonUniform(ctx, slot);
+    const Id image_pointer{ctx.OpAccessChain(ctx.texture_table_image_pointers[def.table_kind],
+                                             ctx.texture_table_images[def.table_kind], slot)};
+    DecorateNonUniform(ctx, image_pointer);
+    const Id image{ctx.OpLoad(def.image_type, image_pointer)};
+    DecorateNonUniform(ctx, image);
+    Id sampler{};
+    if (need_sampler) {
+        const Id sampler_index{ctx.OpSelect(ctx.U32[1], via_header, raw,
+                                            ctx.OpShiftRightLogical(ctx.U32[1], raw,
+                                                                    ctx.Const(20U)))};
+        const Id sampler_directory{ctx.OpIAdd(
+            ctx.U32[1], version,
+            LoadTableMapWord(ctx, ctx.OpIAdd(ctx.U32[1], version,
+                                             ctx.Const(u32{TEXTURE_TABLE_MAP_SAMPLER_DIRECTORY}))))};
+        const Id base{TableMapEntry(ctx, version, sampler_index, TEXTURE_TABLE_MAP_SAMPLER_LIMIT,
+                                    TEXTURE_TABLE_MAP_NULL_SAMPLER, sampler_directory)};
+        const Id sampler_class{ctx.OpBitwiseAnd(
+            ctx.U32[1],
+            ctx.OpShiftRightLogical(ctx.U32[1], entry, ctx.Const(TEXTURE_TABLE_ENTRY_CLASS_SHIFT)),
+            ctx.Const(TEXTURE_TABLE_ENTRY_CLASS_MASK))};
+        const Id sampler_slot{ctx.OpIAdd(ctx.U32[1], base, sampler_class)};
+        DecorateNonUniform(ctx, sampler_slot);
+        const Id sampler_pointer{ctx.OpAccessChain(ctx.texture_table_sampler_pointer,
+                                                   ctx.texture_table_samplers, sampler_slot)};
+        DecorateNonUniform(ctx, sampler_pointer);
+        sampler = ctx.OpLoad(ctx.texture_table_sampler_type, sampler_pointer);
+        DecorateNonUniform(ctx, sampler);
+    }
+    return {image, sampler, entry};
+}
+
+Id TableArrayIndex(EmitContext& ctx, const IR::Value& index) {
+    return index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
+}
+
+/// Whether an access to a texture reads its texels (samples, fetches, gathers) or only its
+/// properties (size, levels, LOD queries), which don't report the element as read.
+enum class TexelAccess : bool { Read, QueryOnly };
+
+Id Texture(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& index,
+           TexelAccess access = TexelAccess::Read) {
     const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+    if (def.gpu_table) {
+        const Id idx{TableArrayIndex(ctx, index)};
+        if (access == TexelAccess::Read) {
+            NoteArrayRead(ctx, def, idx);
+        }
+        const TableElement element{LoadTableElement(ctx, def, idx, true)};
+        const Id object{ctx.OpSampledImage(def.sampled_type, element.image, element.sampler)};
+        DecorateNonUniform(ctx, object);
+        return object;
+    }
     if (def.count > 1) {
-        auto const idx = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
+        auto const idx = TextureArrayElement(
+            ctx, def, index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index));
         const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::SampledImage)};
+        if (access == TexelAccess::Read) {
+            NoteArrayRead(ctx, def, idx);
+        }
         const Id pointer{ctx.OpAccessChain(def.pointer_type, def.id, idx)};
         const Id object{ctx.OpLoad(def.sampled_type, pointer)};
         if (non_uniform) {
@@ -256,7 +432,8 @@ Id Texture(EmitContext& ctx, IR::TextureInstInfo info, [[maybe_unused]] const IR
     }
 }
 
-Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& index) {
+Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& index,
+                TexelAccess access = TexelAccess::Read) {
     if (info.type == TextureType::Buffer) {
         const TextureBufferDefinition& def{ctx.texture_buffers.at(info.descriptor_index)};
         if (def.count > 1) {
@@ -274,9 +451,20 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
         return ctx.OpLoad(ctx.image_buffer_type, def.id);
     } else {
         const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+        if (def.gpu_table) {
+            const Id idx{TableArrayIndex(ctx, index)};
+            if (access == TexelAccess::Read) {
+                NoteArrayRead(ctx, def, idx);
+            }
+            return LoadTableElement(ctx, def, idx, false).image;
+        }
         if (def.count > 1) {
-            auto const idx = index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index);
+            auto const idx = TextureArrayElement(
+                ctx, def, index.IsImmediate() ? ctx.Const(index.U32()) : ctx.Def(index));
             const bool non_uniform{MarkNonUniform(ctx, idx, index, NonUniformKind::SampledImage)};
+            if (access == TexelAccess::Read) {
+                NoteArrayRead(ctx, def, idx);
+            }
             const Id ptr = ctx.OpAccessChain(def.pointer_type, def.id, idx);
             const Id object = ctx.OpLoad(def.sampled_type, ptr);
             const Id image = ctx.OpImage(def.image_type, object);
@@ -395,6 +583,226 @@ Id BitTest(EmitContext& ctx, Id mask, Id bit) {
     const Id shifted{ctx.OpShiftRightLogical(ctx.U32[1], mask, bit)};
     const Id bit_value{ctx.OpBitwiseAnd(ctx.U32[1], shifted, ctx.Const(1u))};
     return ctx.OpINotEqual(ctx.U1, bit_value, ctx.u32_zero_value);
+}
+
+/// Surface model (Profile::surface_logical): whether a single 2D texture is bound as the
+/// top-left part of a larger image, and its logical size (from the push constants).
+struct SurfaceLogical {
+    Id is_logical; ///< bool
+    Id size_u;     ///< uvec2
+    Id size_f;     ///< vec2
+};
+std::optional<SurfaceLogical> SurfaceLogicalOf(EmitContext& ctx,
+                                               const IR::TextureInstInfo& info,
+                                               const IR::Value& index) {
+    if (!ctx.profile.surface_logical || !IsSurfaceLogicalType(info.type)) {
+        return std::nullopt;
+    }
+    const TextureDefinition& def{ctx.textures.at(info.descriptor_index)};
+    if (def.is_multisample) {
+        return std::nullopt;
+    }
+    const auto from_extent{[&](Id is_logical, Id extent) {
+        const Id width{ctx.OpBitwiseAnd(ctx.U32[1], extent, ctx.Const(0xffffu))};
+        const Id height{ctx.OpShiftRightLogical(ctx.U32[1], extent, ctx.Const(16u))};
+        return SurfaceLogical{
+            .is_logical = is_logical,
+            .size_u = ctx.OpCompositeConstruct(ctx.U32[2], width, height),
+            .size_f = ctx.OpCompositeConstruct(ctx.F32[2], ctx.OpConvertUToF(ctx.F32[1], width),
+                                               ctx.OpConvertUToF(ctx.F32[1], height)),
+        };
+    }};
+    if (def.gpu_table) {
+        // An element of a table array: its slot's logical size (TEXTURE_TABLE_LOGICAL_WORDS).
+        const Id entry{LoadTableElement(ctx, def, TableArrayIndex(ctx, index), false).entry};
+        const Id slot{
+            ctx.OpBitwiseAnd(ctx.U32[1], entry, ctx.Const(TEXTURE_TABLE_ENTRY_SLOT_MASK))};
+        const Id extent{LoadTableMapWord(ctx, slot)};
+        return from_extent(ctx.OpINotEqual(ctx.U1, extent, ctx.u32_zero_value), extent);
+    }
+    if (!ctx.uses_surface_logical || def.count != 1) {
+        return std::nullopt;
+    }
+    const u32 global{info.descriptor_index + ctx.texture_rescaling_index};
+    const u32 word{global / 32};
+    const u32 bit{global % 32};
+    const Id push_u32{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
+    const auto load_word{[&](u32 member, Id element) {
+        return ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(push_u32, ctx.rescaling_push_constants,
+                                                        ctx.Const(member), element));
+    }};
+    const Id bits{load_word(ctx.surface_logical_bits_member_index, ctx.Const(word))};
+    const Id is_logical{ctx.OpINotEqual(
+        ctx.U1, ctx.OpBitwiseAnd(ctx.U32[1], bits, ctx.Const(1u << bit)), ctx.u32_zero_value)};
+    // Its size is the one after those of the logical textures before it.
+    Id slot{ctx.OpBitCount(ctx.U32[1],
+                           ctx.OpBitwiseAnd(ctx.U32[1], bits, ctx.Const((1u << bit) - 1u)))};
+    for (u32 i = 0; i < word; ++i) {
+        slot = ctx.OpIAdd(ctx.U32[1], slot,
+                          ctx.OpBitCount(ctx.U32[1], load_word(ctx.surface_logical_bits_member_index,
+                                                               ctx.Const(i))));
+    }
+    slot = ctx.OpUMin(ctx.U32[1], slot, ctx.Const(MAX_SURFACE_LOGICAL_TEXTURES - 1));
+    return from_extent(is_logical, load_word(ctx.surface_logical_extents_member_index, slot));
+}
+
+/// Normalized coordinates of a texture bound as part of a larger image: clamped to the texel
+/// centers at its logical edges (clamp-to-edge, so filtering never reaches past them), then
+/// scaled to the image. Texel (x, y) is the image's texel (x, y).
+/// The coordinate components of a logical texture's normalized coordinates: x and y, then the
+/// array layer or z, kept as they are (LOD queries of arrays take x and y only).
+u32 SurfaceLogicalComponents(const IR::TextureInstInfo& info, bool lod_query) {
+    return info.type == TextureType::Color2D || (lod_query && info.type == TextureType::ColorArray2D)
+               ? 2
+               : 3;
+}
+/// The x and y of a vector of 2 or 3 components.
+Id SurfaceXY(EmitContext& ctx, Id type, Id vector, u32 components) {
+    return components == 2 ? vector : ctx.OpVectorShuffle(type, vector, vector, 0U, 1U);
+}
+
+/// A texel offset operand (constant or runtime, 2 or 3 components) as a float vector.
+Id SurfaceOffsetVector(EmitContext& ctx, const IR::Value& offset, u32 components) {
+    if (!offset.IsImmediate()) {
+        IR::Inst* const inst{offset.InstRecursive()};
+        if (inst->AreAllArgsImmediates() &&
+            (inst->GetOpcode() == IR::Opcode::CompositeConstructU32x2 ||
+             inst->GetOpcode() == IR::Opcode::CompositeConstructU32x3)) {
+            const auto arg{[&](size_t i) {
+                return ctx.Const(static_cast<f32>(static_cast<s32>(inst->Arg(i).U32())));
+            }};
+            return components == 2 ? ctx.ConstantComposite(ctx.F32[2], arg(0), arg(1))
+                                   : ctx.ConstantComposite(ctx.F32[3], arg(0), arg(1), arg(2));
+        }
+    }
+    return ctx.OpConvertSToF(ctx.F32[components],
+                             ctx.OpBitcast(ctx.S32[components], ctx.Def(offset)));
+}
+
+/// Where a gather on a logical texture sampled, for SurfaceGatherEdges: its logical flag and the
+/// position in its texels, offset included, before the edge clamp.
+struct SurfaceGatherPosition {
+    Id is_logical; ///< bool
+    Id texel;      ///< vec2
+    Id size;       ///< vec2, the logical size
+};
+
+/// `offset` (sample and single-offset gather operands), which the caller keeps as its operand:
+/// an image of its own takes it as it is (the hardware offset applies in the selected mip's
+/// texels). A texture bound as part of a larger image (one mip level only) has it added before
+/// the logical clamp, so the clamp sees it (applied after the clamp, it could read past the
+/// logical size), and subtracted after the scaling, where the hardware adds it back.
+Id SurfaceLogicalCoords(EmitContext& ctx, const IR::TextureInstInfo& info, const IR::Value& index,
+                        Id coords, bool lod_query = false, const IR::Value* offset = nullptr,
+                        SurfaceGatherPosition* gather = nullptr) {
+    const std::optional<SurfaceLogical> logical{SurfaceLogicalOf(ctx, info, index)};
+    if (!logical) {
+        return coords;
+    }
+    const u32 components{SurfaceLogicalComponents(info, lod_query)};
+    const Id full_coords{coords};
+    const Id own_coords{SurfaceXY(ctx, ctx.F32[2], coords, components)};
+    coords = own_coords;
+    const Id image{TextureImage(ctx, info, index, TexelAccess::QueryOnly)};
+    const u32 query_components{info.type == TextureType::Color2D ? 2u : 3u};
+    const Id full_size{
+        ctx.OpImageQuerySizeLod(ctx.U32[query_components], image, ctx.u32_zero_value)};
+    const Id physical{ctx.OpConvertUToF(
+        ctx.F32[2], SurfaceXY(ctx, ctx.U32[2], full_size, query_components))};
+    Id hardware_offset{};
+    if (offset != nullptr && !offset->IsEmpty() && !offset->IsImmediate() && !lod_query) {
+        const u32 offset_components{info.type == TextureType::Color3D ? 3u : 2u};
+        const Id offset_xy{SurfaceXY(ctx, ctx.F32[2],
+                                     SurfaceOffsetVector(ctx, *offset, offset_components),
+                                     offset_components)};
+        coords = ctx.OpFAdd(ctx.F32[2], coords, ctx.OpFDiv(ctx.F32[2], offset_xy, logical->size_f));
+        hardware_offset = ctx.OpFDiv(ctx.F32[2], offset_xy, physical);
+    }
+    if (gather != nullptr) {
+        *gather = SurfaceGatherPosition{
+            .is_logical = logical->is_logical,
+            .texel = ctx.OpFMul(ctx.F32[2], coords, logical->size_f),
+            .size = logical->size_f,
+        };
+    }
+    const Id half{ctx.Const(0.5f)};
+    const Id one{ctx.Const(1.0f)};
+    const Id half_texel{
+        ctx.OpFDiv(ctx.F32[2], ctx.ConstantComposite(ctx.F32[2], half, half), logical->size_f)};
+    // The right and bottom edges are inside the image: clamped a little before the last texel
+    // center, so filtering and gathers (2x2 footprints, also at zero weight: 0 * NaN is NaN)
+    // never read the larger image's texels past the size, which may hold anything. The left and
+    // top edges are the image's own (clamp to edge as for the texture's own image).
+    const Id inset{ctx.Const(0.5f + 1.0f / 128.0f)};
+    const Id high_inset{
+        ctx.OpFDiv(ctx.F32[2], ctx.ConstantComposite(ctx.F32[2], inset, inset), logical->size_f)};
+    const Id high{ctx.OpFMax(
+        ctx.F32[2], ctx.OpFSub(ctx.F32[2], ctx.ConstantComposite(ctx.F32[2], one, one), high_inset),
+        half_texel)};
+    const Id clamped{ctx.OpFClamp(ctx.F32[2], coords, half_texel, high)};
+    Id scaled{
+        ctx.OpFMul(ctx.F32[2], clamped, ctx.OpFDiv(ctx.F32[2], logical->size_f, physical))};
+    if (Sirit::ValidId(hardware_offset)) {
+        scaled = ctx.OpFSub(ctx.F32[2], scaled, hardware_offset);
+    }
+    const Id bvec2{ctx.TypeVector(ctx.U1, 2)};
+    const Id select{ctx.OpCompositeConstruct(bvec2, logical->is_logical, logical->is_logical)};
+    const Id xy{ctx.OpSelect(ctx.F32[2], select, scaled, own_coords)};
+    // The layer or z as it was.
+    return components == 2 ? xy : ctx.OpVectorShuffle(ctx.F32[3], xy, full_coords, 0U, 1U, 4U);
+}
+
+/// A gather's four texels at a logical texture's edges, as clamp to edge addresses them: past
+/// the last texel center both columns (rows) are the last one, before the first both are the
+/// first. The clamped coordinates keep the 2x2 footprint inside the logical size, one texel in
+/// from where clamp to edge puts it; the taps are copied across instead.
+/// Components: x (i0, j1), y (i1, j1), z (i1, j0), w (i0, j0).
+Id SurfaceGatherEdges(EmitContext& ctx, bool is_integer, Id color,
+                      const SurfaceGatherPosition& position) {
+    const Id type{is_integer ? ctx.U32[4] : ctx.F32[4]};
+    const Id component_type{is_integer ? ctx.U32[1] : ctx.F32[1]};
+    const auto tap{[&](u32 i) { return ctx.OpCompositeExtract(component_type, color, i); }};
+    Id x{tap(0)};
+    Id y{tap(1)};
+    Id z{tap(2)};
+    Id w{tap(3)};
+    const Id half{ctx.Const(0.5f)};
+    const Id one{ctx.Const(1.0f)};
+    const auto axis_of{[&](Id vector, u32 axis) {
+        return ctx.OpCompositeExtract(ctx.F32[1], vector, axis);
+    }};
+    // Past the last texel center: only with two or more texels (the clamped footprint is then
+    // the last two; with one it is that texel and the one after).
+    const auto past_end{[&](u32 axis) {
+        const Id texel{axis_of(position.texel, axis)};
+        const Id size{axis_of(position.size, axis)};
+        const Id past{ctx.OpFOrdGreaterThanEqual(ctx.U1, texel, ctx.OpFSub(ctx.F32[1], size, half))};
+        return ctx.OpLogicalAnd(ctx.U1, position.is_logical,
+                                ctx.OpLogicalAnd(ctx.U1, past,
+                                                 ctx.OpFOrdGreaterThan(ctx.U1, size, one)));
+    }};
+    const auto before_start{[&](u32 axis) {
+        return ctx.OpLogicalAnd(ctx.U1, position.is_logical,
+                                ctx.OpFOrdLessThan(ctx.U1, axis_of(position.texel, axis), half));
+    }};
+    const auto pick{[&](Id condition, Id from, Id to) {
+        return ctx.OpSelect(component_type, condition, from, to);
+    }};
+    // Columns: i1 takes i0 before the left edge, i0 takes i1 past the right.
+    const Id left{before_start(0)};
+    y = pick(left, x, y);
+    z = pick(left, w, z);
+    const Id right{past_end(0)};
+    x = pick(right, y, x);
+    w = pick(right, z, w);
+    // Rows: j1 takes j0 before the top edge, j0 takes j1 past the bottom.
+    const Id top{before_start(1)};
+    x = pick(top, w, x);
+    y = pick(top, z, y);
+    const Id bottom{past_end(1)};
+    w = pick(bottom, x, w);
+    z = pick(bottom, y, z);
+    return ctx.OpCompositeConstruct(type, x, y, z, w);
 }
 
 Id ImageGatherSubpixelOffset(EmitContext& ctx, const IR::TextureInstInfo& info, Id texture,
@@ -558,12 +966,14 @@ Id EmitBoundImageWrite(EmitContext&) {
 Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                               Id bias_lc, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, false, &offset);
+    const IR::Value& operand_offset{offset};
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     Id color;
     if (ctx.stage == Stage::Fragment) {
         const ImageOperands operands(ctx, info.has_bias != 0, false, info.has_lod_clamp != 0,
-                                     bias_lc, offset);
+                                     bias_lc, operand_offset);
         color = Emit(&EmitContext::OpImageSparseSampleImplicitLod,
                     &EmitContext::OpImageSampleImplicitLod, ctx, inst, result_type,
                     Texture(ctx, info, index), coords, operands.MaskOptional(), operands.Span());
@@ -572,7 +982,7 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value&
         // if the lod was explicitly zero.  This may change on Turing with implicit compute
         // derivatives
         const Id lod{ctx.Const(0.0f)};
-        const ImageOperands operands(ctx, false, true, info.has_lod_clamp != 0, lod, offset);
+        const ImageOperands operands(ctx, false, true, info.has_lod_clamp != 0, lod, operand_offset);
         color = Emit(&EmitContext::OpImageSparseSampleExplicitLod,
                     &EmitContext::OpImageSampleExplicitLod, ctx, inst, result_type,
                     Texture(ctx, info, index), coords, operands.Mask(), operands.Span());
@@ -583,27 +993,26 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value&
 Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                               Id lod, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, false, &offset);
+    const IR::Value& operand_offset{offset};
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
-    const ImageOperands operands(ctx, false, true, false, lod, offset);
+    const ImageOperands operands(ctx, false, true, false, lod, operand_offset);
 
     Id result = Emit(&EmitContext::OpImageSparseSampleExplicitLod,
                      &EmitContext::OpImageSampleExplicitLod, ctx, inst, result_type,
                      Texture(ctx, info, index), coords, operands.Mask(), operands.Span());
-#ifdef __ANDROID__
-    if (!is_integer && Settings::values.fix_bloom_effects.GetValue()) {
-        result = ctx.OpVectorTimesScalar(ctx.F32[4], result, ctx.Const(0.98f));
-    }
-#endif
     return is_integer ? ctx.OpBitcast(ctx.F32[4], result) : result;
 }
 
 Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
                                   Id coords, Id dref, Id bias_lc, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, false, &offset);
+    const IR::Value& operand_offset{offset};
     if (ctx.stage == Stage::Fragment) {
         const ImageOperands operands(ctx, info.has_bias != 0, false, info.has_lod_clamp != 0,
-                                     bias_lc, offset);
+                                     bias_lc, operand_offset);
         return Emit(&EmitContext::OpImageSparseSampleDrefImplicitLod,
                     &EmitContext::OpImageSampleDrefImplicitLod, ctx, inst, ctx.F32[1],
                     Texture(ctx, info, index), coords, dref, operands.MaskOptional(),
@@ -612,7 +1021,7 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Va
         // Implicit lods in compute behave on hardware as if sampling from LOD 0.
         // This check is to ensure all drivers behave this way.
         const Id lod{ctx.Const(0.0f)};
-        const ImageOperands operands(ctx, false, true, false, lod, offset);
+        const ImageOperands operands(ctx, false, true, false, lod, operand_offset);
         return Emit(&EmitContext::OpImageSparseSampleDrefExplicitLod,
                     &EmitContext::OpImageSampleDrefExplicitLod, ctx, inst, ctx.F32[1],
                     Texture(ctx, info, index), coords, dref, operands.Mask(), operands.Span());
@@ -622,7 +1031,9 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Va
 Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index,
                                   Id coords, Id dref, Id lod, const IR::Value& offset) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    const ImageOperands operands(ctx, false, true, false, lod, offset);
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, false, &offset);
+    const IR::Value& operand_offset{offset};
+    const ImageOperands operands(ctx, false, true, false, lod, operand_offset);
     return Emit(&EmitContext::OpImageSparseSampleDrefExplicitLod,
                 &EmitContext::OpImageSampleDrefExplicitLod, ctx, inst, ctx.F32[1],
                 Texture(ctx, info, index), coords, dref, operands.Mask(), operands.Span());
@@ -631,31 +1042,49 @@ Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, const IR::Va
 Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                    const IR::Value& offset, const IR::Value& offset2) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    // A single offset is seen by the logical clamp; four (offset2) apply after it.
+    SurfaceGatherPosition position{};
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, false,
+                                  offset2.IsEmpty() ? &offset : nullptr,
+                                  offset2.IsEmpty() ? &position : nullptr);
+    const IR::Value& operand_offset{offset};
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands operands(ctx, operand_offset, offset2);
     if (ctx.profile.need_gather_subpixel_offset) {
         coords = ImageGatherSubpixelOffset(ctx, info, TextureImage(ctx, info, index), coords);
     }
-    const Id color{Emit(&EmitContext::OpImageSparseGather, &EmitContext::OpImageGather, ctx, inst,
+    Id color{Emit(&EmitContext::OpImageSparseGather, &EmitContext::OpImageGather, ctx, inst,
                         result_type, Texture(ctx, info, index), coords,
                         ctx.Const(info.gather_component), operands.MaskOptional(),
                         operands.Span())};
+    if (Sirit::ValidId(position.is_logical)) {
+        color = SurfaceGatherEdges(ctx, is_integer, color, position);
+    }
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
 Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                        const IR::Value& offset, const IR::Value& offset2, Id dref) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    // A single offset is seen by the logical clamp; four (offset2) apply after it.
+    SurfaceGatherPosition position{};
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, false,
+                                  offset2.IsEmpty() ? &offset : nullptr,
+                                  offset2.IsEmpty() ? &position : nullptr);
+    const IR::Value& operand_offset{offset};
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
-    const ImageOperands operands(ctx, offset, offset2);
+    const ImageOperands operands(ctx, operand_offset, offset2);
     if (ctx.profile.need_gather_subpixel_offset) {
         coords = ImageGatherSubpixelOffset(ctx, info, TextureImage(ctx, info, index), coords);
     }
-    const Id color{Emit(&EmitContext::OpImageSparseDrefGather, &EmitContext::OpImageDrefGather,
+    Id color{Emit(&EmitContext::OpImageSparseDrefGather, &EmitContext::OpImageDrefGather,
                         ctx, inst, result_type, Texture(ctx, info, index), coords, dref,
                         operands.MaskOptional(), operands.Span())};
+    if (Sirit::ValidId(position.is_logical)) {
+        color = SurfaceGatherEdges(ctx, is_integer, color, position);
+    }
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
@@ -673,16 +1102,34 @@ Id EmitImageFetch(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id c
         lod = Id{};
     }
     const ImageOperands operands(lod, ms);
-    const Id color{Emit(&EmitContext::OpImageSparseFetch, &EmitContext::OpImageFetch, ctx, inst,
-                        result_type, TextureImage(ctx, info, index), coords,
-                        operands.MaskOptional(), operands.Span())};
+    Id color{Emit(&EmitContext::OpImageSparseFetch, &EmitContext::OpImageFetch, ctx, inst,
+                  result_type, TextureImage(ctx, info, index), coords, operands.MaskOptional(),
+                  operands.Span())};
+    if (!Sirit::ValidId(ms)) {
+        if (const std::optional<SurfaceLogical> logical{SurfaceLogicalOf(ctx, info, index)}) {
+            // Texels past its size read zero, as from the texture's own image (robust access),
+            // not the larger image's.
+            const u32 components{SurfaceLogicalComponents(info, false)};
+            const Id unsigned_coords{
+                SurfaceXY(ctx, ctx.U32[2], ctx.OpBitcast(ctx.U32[components], coords), components)};
+            const Id inside_xy{ctx.OpULessThan(ctx.TypeVector(ctx.U1, 2), unsigned_coords,
+                                               logical->size_u)};
+            const Id inside{ctx.OpAll(ctx.U1, inside_xy)};
+            const Id keep{ctx.OpLogicalOr(ctx.U1, ctx.OpLogicalNot(ctx.U1, logical->is_logical),
+                                          inside)};
+            const Id bvec4{ctx.TypeVector(ctx.U1, 4)};
+            const Id zero{is_integer ? ctx.ConstantNull(ctx.U32[4]) : ctx.ConstantNull(ctx.F32[4])};
+            color = ctx.OpSelect(result_type, ctx.OpCompositeConstruct(bvec4, keep, keep, keep, keep),
+                                 color, zero);
+        }
+    }
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
 }
 
 Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id lod,
                             const IR::Value& skip_mips_val) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
-    const Id image{TextureImage(ctx, info, index)};
+    const Id image{TextureImage(ctx, info, index, TexelAccess::QueryOnly)};
     const Id zero{ctx.u32_zero_value};
     const bool skip_mips{skip_mips_val.U1()};
     const auto mips{[&] { return skip_mips ? zero : ctx.OpImageQueryLevels(ctx.U32[1], image); }};
@@ -692,6 +1139,21 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& i
         return uses_lod ? ctx.OpImageQuerySizeLod(type, image, lod)
                         : ctx.OpImageQuerySize(type, image);
     }};
+    if (const std::optional<SurfaceLogical> logical{SurfaceLogicalOf(ctx, info, index)}) {
+        // Its own size, not the image's (layers or depth as they are).
+        const Id bvec2{ctx.TypeVector(ctx.U1, 2)};
+        const Id select{
+            ctx.OpCompositeConstruct(bvec2, logical->is_logical, logical->is_logical)};
+        if (info.type == TextureType::Color2D) {
+            const Id size{ctx.OpSelect(ctx.U32[2], select, logical->size_u, query(ctx.U32[2]))};
+            return ctx.OpCompositeConstruct(ctx.U32[4], size, zero, mips());
+        }
+        const Id full{query(ctx.U32[3])};
+        const Id size{ctx.OpSelect(ctx.U32[2], select, logical->size_u,
+                                   ctx.OpVectorShuffle(ctx.U32[2], full, full, 0U, 1U))};
+        return ctx.OpCompositeConstruct(ctx.U32[4], size, ctx.OpCompositeExtract(ctx.U32[1], full, 2),
+                                        mips());
+    }
     switch (info.type) {
     case TextureType::Color1D:
         return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[1]), zero, zero, mips());
@@ -712,8 +1174,9 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, const IR::Value& i
 
 Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, true);
     const Id zero{ctx.f32_zero_value};
-    const Id sampler{Texture(ctx, info, index)};
+    const Id sampler{Texture(ctx, info, index, TexelAccess::QueryOnly)};
     return ctx.OpCompositeConstruct(ctx.F32[4], ctx.OpImageQueryLod(ctx.F32[2], sampler, coords),
                                     zero, zero);
 }
@@ -721,17 +1184,97 @@ Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, I
 Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords,
                      Id derivatives, const IR::Value& offset, Id lod_clamp) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    const bool two_derivatives{info.num_derivatives == 2};
+    coords = SurfaceLogicalCoords(ctx, info, index, coords, false,
+                                  two_derivatives ? &offset : nullptr);
+    if (two_derivatives) {
+        if (const std::optional<SurfaceLogical> logical{SurfaceLogicalOf(ctx, info, index)}) {
+            // Derivatives of normalized coordinates scale with them (logical / physical size),
+            // keeping their footprint in texels: (du/dx, du/dy, dv/dx, dv/dy).
+            const Id image{TextureImage(ctx, info, index, TexelAccess::QueryOnly)};
+            const u32 query_components{info.type == TextureType::Color2D ? 2u : 3u};
+            const Id full_size{
+                ctx.OpImageQuerySizeLod(ctx.U32[query_components], image, ctx.u32_zero_value)};
+            const Id physical{ctx.OpConvertUToF(
+                ctx.F32[2], SurfaceXY(ctx, ctx.U32[2], full_size, query_components))};
+            const Id scale{ctx.OpFDiv(ctx.F32[2], logical->size_f, physical)};
+            const Id sx{ctx.OpCompositeExtract(ctx.F32[1], scale, 0)};
+            const Id sy{ctx.OpCompositeExtract(ctx.F32[1], scale, 1)};
+            const Id one{ctx.Const(1.0f)};
+            const Id factor{ctx.OpCompositeConstruct(ctx.F32[4], sx, sx, sy, sy)};
+            const Id unit{ctx.ConstantComposite(ctx.F32[4], one, one, one, one)};
+            const Id bvec4{ctx.TypeVector(ctx.U1, 4)};
+            const Id select{ctx.OpCompositeConstruct(bvec4, logical->is_logical,
+                                                     logical->is_logical, logical->is_logical,
+                                                     logical->is_logical)};
+            derivatives = ctx.OpFMul(ctx.F32[4], derivatives,
+                                     ctx.OpSelect(ctx.F32[4], select, factor, unit));
+        }
+    }
+    const IR::Value& operand_offset{offset};
     const bool is_integer{IsTextureInteger(ctx, info)};
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     const auto operands = info.num_derivatives == 3
                               ? ImageOperands(ctx, info.has_lod_clamp != 0, derivatives,
                                               ctx.Def(offset), {}, lod_clamp)
                               : ImageOperands(ctx, info.has_lod_clamp != 0, derivatives,
-                                              info.num_derivatives, offset, lod_clamp);
+                                              info.num_derivatives, operand_offset, lod_clamp);
     const Id color{Emit(&EmitContext::OpImageSparseSampleExplicitLod,
                         &EmitContext::OpImageSampleExplicitLod, ctx, inst, result_type,
                         Texture(ctx, info, index), coords, operands.Mask(), operands.Span())};
     return is_integer ? ctx.OpBitcast(ctx.F32[4], color) : color;
+}
+
+/// Integer coordinates of a storage image bound as part of a larger image (surface model): those
+/// past its logical size are made out of bounds of the image, so reads, writes and atomics get
+/// the device's out-of-bounds behavior there, as for an image of its own size.
+Id SurfaceLogicalImageCoords(EmitContext& ctx, IR::Inst* inst, Id coords) {
+    const auto info{inst->Flags<IR::TextureInstInfo>()};
+    if (!ctx.uses_surface_logical || !IsSurfaceLogicalType(info.type)) {
+        return coords;
+    }
+    if (ctx.images.at(info.descriptor_index).count != 1) {
+        return coords;
+    }
+    const u32 global{info.descriptor_index + ctx.image_rescaling_index};
+    const u32 word{NUM_TEXTURE_SCALING_WORDS + global / 32};
+    const u32 bit{global % 32};
+    const Id push_u32{ctx.TypePointer(spv::StorageClass::PushConstant, ctx.U32[1])};
+    const auto load_word{[&](u32 member, Id element) {
+        return ctx.OpLoad(ctx.U32[1], ctx.OpAccessChain(push_u32, ctx.rescaling_push_constants,
+                                                        ctx.Const(member), element));
+    }};
+    const Id bits{load_word(ctx.surface_logical_bits_member_index, ctx.Const(word))};
+    const Id is_logical{ctx.OpINotEqual(
+        ctx.U1, ctx.OpBitwiseAnd(ctx.U32[1], bits, ctx.Const(1u << bit)), ctx.u32_zero_value)};
+    // Its size is the one after those of the logical textures and images before it.
+    Id slot{ctx.OpBitCount(ctx.U32[1],
+                           ctx.OpBitwiseAnd(ctx.U32[1], bits, ctx.Const((1u << bit) - 1u)))};
+    for (u32 i = 0; i < word; ++i) {
+        slot = ctx.OpIAdd(ctx.U32[1], slot,
+                          ctx.OpBitCount(ctx.U32[1], load_word(ctx.surface_logical_bits_member_index,
+                                                               ctx.Const(i))));
+    }
+    slot = ctx.OpUMin(ctx.U32[1], slot, ctx.Const(MAX_SURFACE_LOGICAL_TEXTURES - 1));
+    const Id extent{load_word(ctx.surface_logical_extents_member_index, slot)};
+    const Id size{ctx.OpCompositeConstruct(
+        ctx.U32[2], ctx.OpBitwiseAnd(ctx.U32[1], extent, ctx.Const(0xffffu)),
+        ctx.OpShiftRightLogical(ctx.U32[1], extent, ctx.Const(16u)))};
+    // x and y checked; the layer or z kept (all made out of bounds when x or y is).
+    const u32 components{info.type == TextureType::Color2D ? 2u : 3u};
+    const Id bvec2{ctx.TypeVector(ctx.U1, 2)};
+    const Id unsigned_coords{ctx.OpBitcast(ctx.U32[components], coords)};
+    const Id inside{ctx.OpAll(
+        ctx.U1, ctx.OpULessThan(bvec2, SurfaceXY(ctx, ctx.U32[2], unsigned_coords, components),
+                                size))};
+    const Id outside{ctx.OpLogicalAnd(ctx.U1, is_logical, ctx.OpLogicalNot(ctx.U1, inside))};
+    const Id out_of_bounds{components == 2
+                               ? ctx.Const(0xffffffffu, 0xffffffffu)
+                               : ctx.Const(0xffffffffu, 0xffffffffu, 0xffffffffu)};
+    const Id bvec{ctx.TypeVector(ctx.U1, components)};
+    const Id select{components == 2 ? ctx.OpCompositeConstruct(bvec, outside, outside)
+                                    : ctx.OpCompositeConstruct(bvec, outside, outside, outside)};
+    return ctx.OpSelect(ctx.U32[components], select, out_of_bounds, unsigned_coords);
 }
 
 Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords) {
@@ -740,6 +1283,7 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
         LOG_WARNING(Shader_SPIRV, "Typeless image read not supported by host");
         return ctx.ConstantNull(ctx.U32[4]);
     }
+    coords = SurfaceLogicalImageCoords(ctx, inst, coords);
     const auto [image, is_integer] = Image(ctx, index, info);
     const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
     Id color{Emit(&EmitContext::OpImageSparseRead, &EmitContext::OpImageRead, ctx, inst,
@@ -752,6 +1296,7 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
 
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color) {
     const auto info{inst->Flags<IR::TextureInstInfo>()};
+    coords = SurfaceLogicalImageCoords(ctx, inst, coords);
     const auto [image, is_integer] = Image(ctx, index, info);
     if (!is_integer) {
         color = ctx.OpBitcast(ctx.F32[4], color);
@@ -769,6 +1314,18 @@ Id EmitIsTextureScaled(EmitContext& ctx, const IR::Value& index) {
         const Id mask{ctx.OpBitcast(ctx.U32[1], mask_f32)};
         return BitTest(ctx, mask, ctx.Def(index));
     }
+}
+
+Id EmitIsTextureElementScaled(EmitContext& ctx, const IR::Value& index,
+                               const IR::Value& element) {
+    const TextureDefinition& def{ctx.textures.at(index.U32())};
+    if (!def.gpu_table) {
+        return EmitIsTextureScaled(ctx, index);
+    }
+    const Id entry{LoadTableElement(ctx, def, TableArrayIndex(ctx, element), false).entry};
+    return ctx.OpINotEqual(
+        ctx.U1, ctx.OpBitwiseAnd(ctx.U32[1], entry, ctx.Const(TEXTURE_TABLE_ENTRY_RESCALED)),
+        ctx.u32_zero_value);
 }
 
 Id EmitIsImageScaled(EmitContext& ctx, const IR::Value& index) {

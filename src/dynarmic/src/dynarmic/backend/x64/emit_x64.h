@@ -18,7 +18,7 @@
 
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
-#include <boost/container/stable_vector.hpp>
+#include <deque>
 #include <boost/container/small_vector.hpp>
 
 #include "dynarmic/backend/x64/xbyak.h"
@@ -56,11 +56,13 @@ using HalfVectorArray = std::array<T, A64FullVectorWidth::value / mcl::bitsizeof
 
 using SharedLabel = Xbyak::Label*;
 struct EmitContext {
-    EmitContext(RegAlloc& reg_alloc, IR::Block& block, boost::container::stable_vector<Xbyak::Label>& shared_labels);
+    EmitContext(RegAlloc& reg_alloc, IR::Block& block, std::deque<Xbyak::Label>& shared_labels);
     virtual ~EmitContext();
     virtual FP::FPCR FPCR(bool fpcr_controlled = true) const = 0;
     virtual bool HasOptimization(OptimizationFlag flag) const = 0;
 
+    /// Labels that live until the block is emitted (a deque keeps their addresses, allocating in
+    /// chunks rather than per label).
     [[nodiscard]] inline Xbyak::Label* GenSharedLabel() noexcept {
         return &shared_labels.emplace_back();
     }
@@ -68,7 +70,7 @@ struct EmitContext {
     std::vector<std::function<void()>> deferred_emits;
     RegAlloc& reg_alloc;
     IR::Block& block;
-    boost::container::stable_vector<Xbyak::Label>& shared_labels;
+    std::deque<Xbyak::Label>& shared_labels;
 };
 
 class EmitX64 {

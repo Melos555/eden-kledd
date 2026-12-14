@@ -7,6 +7,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <thread>
 
@@ -110,6 +111,14 @@ private:
     std::array<CommandListProcessor, MaxRendererSessions> command_list_processors{};
     /// The streams which will receive the processed samples
     std::array<Sink::SinkStream*, MaxRendererSessions> streams{};
+    /// Render pacing (PaceRender in the .cpp): a fresh beat and cushion for each run.
+    struct PacingState {
+        std::chrono::steady_clock::time_point next{};
+        std::chrono::steady_clock::time_point calm_since{};
+        double average_queued = -1.0;
+        double target = 5.0;
+    };
+    PacingState pacing{};
     /// CPU Tick when the DSP was signalled to process, uses time rather than tick
     u64 signalled_tick{0};
 };

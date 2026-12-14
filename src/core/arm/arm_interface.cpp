@@ -3,6 +3,8 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <span>
 #include "common/logging.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/debug.h"
@@ -26,20 +28,57 @@ void ArmInterface::LogBacktrace(Kernel::KProcess* process) const {
         ctx.r[28], ctx.fp, ctx.lr, ctx.sp,
     };
 
-    std::string msg = fmt::format("Backtrace @ PC={:016X}\n", ctx.pc);
+    std::string msg = std::format("Backtrace @ PC={:016X}\n", ctx.pc);
     for (size_t i = 0; i < 32; i += 4)
-        msg += fmt::format("R{:02}={:016X} R{:02}={:016X} R{:02}={:016X} R{:02}={:016X}\n",
+        msg += std::format("R{:02}={:016X} R{:02}={:016X} R{:02}={:016X} R{:02}={:016X}\n",
             i + 0, xreg[i + 0], i + 1, xreg[i + 1],
             i + 2, xreg[i + 2], i + 3, xreg[i + 3]);
     for (size_t i = 0; i < 32; i += 2)
-        msg += fmt::format("V{:02}={:016X}_{:016X} V{:02}={:016X}_{:016X}\n",
+        msg += std::format("V{:02}={:016X}_{:016X} V{:02}={:016X}_{:016X}\n",
             i + 0, ctx.v[i + 0][0], ctx.v[i + 0][1],
             i + 1, ctx.v[i + 1][0], ctx.v[i + 1][1]);
-    msg += fmt::format("PSTATE={:08X} FPCR={:08X} FPSR={:08X} TPIDR={:016X}\n", ctx.pstate, ctx.fpcr, ctx.fpsr, ctx.tpidr);
-    msg += fmt::format("{:20}{:20}{:20}{:20}{}\n", "Module", "Address", "Original Address", "Offset", "Symbol");
+    msg += std::format("PSTATE={:08X} FPCR={:08X} FPSR={:08X} TPIDR={:016X}\n", ctx.pstate, ctx.fpcr, ctx.fpsr, ctx.tpidr);
+    msg += std::format("{:20}{:20}{:20}{:20}{}\n", "Module", "Address", "Original Address", "Offset", "Symbol");
     auto const backtrace = GetBacktraceFromContext(process, ctx);
     for (auto const& entry : backtrace)
-        msg += fmt::format("{:20}{:016X}    {:016X}    {:016X}    {}\n", entry.module, entry.address, entry.original_address, entry.offset, entry.name);
+        msg += std::format("{:20}{:016X}    {:016X}    {:016X}    {}\n", entry.module, entry.address, entry.original_address, entry.offset, entry.name);
+    LOG_ERROR(Core_ARM, "{}", msg);
+    LogPointedMemory(process, xreg);
+}
+
+void ArmInterface::LogPointedMemory(Kernel::KProcess* process,
+                                    std::span<const u64, 32> xreg) const {
+    // The guest memory the registers point at, and one level further from the stack: what a
+    // fault's code was working on (its objects, the saved registers of its callers).
+    auto& memory = process->GetMemory();
+    std::string msg = "Memory at registers:\n";
+    const auto dump = [&](std::string_view label, u64 address, size_t bytes) {
+        std::array<u64, 32> words{};
+        bytes = std::min(bytes, sizeof(words));
+        if (!memory.IsValidVirtualAddressRange(address, bytes) ||
+            !memory.ReadBlock(address, words.data(), bytes)) {
+            return false;
+        }
+        msg += std::format("{} @ {:016X}:\n", label, address);
+        for (size_t i = 0; i < bytes / sizeof(u64); i += 4) {
+            msg += std::format("  +{:03X}:", i * sizeof(u64));
+            for (size_t j = i; j < std::min(i + 4, bytes / sizeof(u64)); ++j) {
+                msg += std::format(" {:016X}", words[j]);
+            }
+            msg += '\n';
+        }
+        return true;
+    };
+    for (size_t i = 0; i < 31; ++i) {
+        dump(std::format("R{:02}", i), xreg[i], 0x100);
+    }
+    std::array<u64, 32> stack{};
+    if (dump("SP", xreg[31], sizeof(stack)) &&
+        memory.ReadBlock(xreg[31], stack.data(), sizeof(stack))) {
+        for (size_t i = 0; i < stack.size(); ++i) {
+            dump(std::format("[SP+{:03X}]", i * sizeof(u64)), stack[i], 0x80);
+        }
+    }
     LOG_ERROR(Core_ARM, "{}", msg);
 }
 

@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QList>
+#include <QPointer>
 #include <QPushButton>
 #include <QStandardItemModel>
 #include <QString>
@@ -40,6 +41,7 @@ enum class StartGameType;
 class GameCarousel;
 
 class QAbstractItemView;
+class QMenu;
 namespace Core {
 class System;
 }
@@ -105,6 +107,7 @@ signals:
     void RemovePlayTimeRequested(u64 program_id);
     void SetPlayTimeRequested(u64 program_id);
     void DumpRomFSRequested(u64 program_id, const std::string& game_path, DumpRomFSTarget target);
+    void ConvertAstcToBcnRequested(u64 program_id, const std::string& game_path);
     void VerifyIntegrityRequested(const std::string& game_path);
     void CopyTIDRequested(u64 program_id);
     void CreateShortcut(u64 program_id, const std::string& game_path,
@@ -155,6 +158,7 @@ private:
     Settings::GameListMode game_list_mode;
 
     ControllerNavigation* controller_navigation = nullptr;
+    QPointer<QMenu> controller_context_menu;
 
     QVariantAnimation* vertical_scroll = nullptr;
     QVariantAnimation* horizontal_scroll = nullptr;

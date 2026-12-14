@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
@@ -10,13 +10,26 @@
 // The sections using code from Ryujinx are marked with a link to the original version
 
 #include <algorithm>
+#include <cmath>
+#include <deque>
+#include <condition_variable>
+#include <unordered_set>
+#include <thread>
+#include <mutex>
+#include <format>
+#include <functional>
+#include <fstream>
+#include <filesystem>
 #include <array>
+#include <atomic>
 #include <numeric>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "common/alignment.h"
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 #include "common/assert.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
@@ -32,6 +45,7 @@
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/samples_helper.h"
+#include "video_core/texture_cache/bcn_cache.h"
 #include "video_core/texture_cache/util.h"
 #include "video_core/textures/astc.h"
 #include "video_core/textures/bcn.h"
@@ -843,64 +857,169 @@ bool IsValidEntry(const Tegra::MemoryManager& gpu_memory, const TICEntry& config
     return gpu_memory.GpuToCpuAddress(address, guest_size_bytes).has_value();
 }
 
-u32 ImageSliceGroupSlices(const ImageInfo& info) {
-    return 1U << info.block.depth;
+namespace {
+struct UnswizzleJob {
+    std::span<u8> output;
+    std::span<const u8> input;
+    u32 width;
+    u32 height;
+    u32 depth;
+    u32 block_height;
+    u32 block_depth;
+    u32 bytes_per_pixel;
+    u32 stride_alignment;
+};
+
+/// Unswizzling threads: half the host's, at most 8.
+u32 UnswizzleThreads() {
+    static const u32 threads = (std::clamp)(std::thread::hardware_concurrency() / 2, 1U, 8U);
+    return threads;
 }
 
-u64 ImageSliceGroupBytes(const ImageInfo& info, u64 guest_size_bytes) {
-    if (info.type != ImageType::e3D || info.resources.levels != 1 ||
-        info.resources.layers != 1 || info.num_samples != 1) {
-        return 0;
+/// Helper threads for unswizzling, started once: a texture's slabs are spread over them and the
+/// calling thread, which waits until all are done. Creating threads per texture cost more than a
+/// medium texture's unswizzle, so only large ones could be split before.
+class UnswizzlePool {
+public:
+    static UnswizzlePool& Get() {
+        static UnswizzlePool pool;
+        return pool;
     }
-    const LevelInfo level_info =
-        MakeLevelInfo(info.format, info.size, info.block, info.tile_width_spacing, 1);
-    const u64 level_bytes = CalculateLevelSize(level_info, 0);
-    const u32 num_groups = Common::DivCeil(info.size.depth, ImageSliceGroupSlices(info));
-    if (level_bytes == 0 || num_groups == 0 || level_bytes % num_groups != 0 ||
-        level_bytes > guest_size_bytes) {
-        return 0;
+
+    /// Runs work(i) for every i below count, here and on the helpers, and returns when all are
+    /// done and every helper is idle again. A second caller while one runs (another thread)
+    /// does its share alone instead of waiting.
+    void Run(size_t count, const std::function<void(size_t)>& work) {
+        std::unique_lock busy{run_mutex, std::try_to_lock};
+        if (!busy || helpers.empty() || count <= 1) {
+            for (size_t i = 0; i < count; ++i) {
+                work(i);
+            }
+            return;
+        }
+        {
+            std::scoped_lock lk{mutex};
+            task = &work;
+            task_count = count;
+            next.store(0, std::memory_order_relaxed);
+            active_helpers = helpers.size();
+            ++generation;
+        }
+        cv.notify_all();
+        Drain(work, count);
+        // The helpers may still be running their last item; this round's task and counter
+        // must outlive every one of them.
+        std::unique_lock lk{mutex};
+        done_cv.wait(lk, [this] { return active_helpers == 0; });
+        task = nullptr;
     }
-    return level_bytes / num_groups;
-}
 
-u64 ImageSliceGroupHostBytes(const ImageInfo& info) {
-    const Extent2D tile_size = DefaultBlockSize(info.format);
-    const Extent3D num_tiles = AdjustTileSize(info.size, tile_size);
-    return static_cast<u64>(num_tiles.width) * num_tiles.height * BytesPerBlock(info.format) *
-           ImageSliceGroupSlices(info);
-}
+private:
+    UnswizzlePool() {
+        const u32 threads = UnswizzleThreads();
+        for (u32 i = 1; i < threads; ++i) {
+            helpers.emplace_back([this](std::stop_token stop) { Helper(stop); });
+        }
+    }
 
-BufferImageCopy UnswizzleImageSliceGroup(const ImageInfo& info, std::span<const u8> input,
-                                         std::span<u8> output, u32 z_start, u32 z_count,
-                                         size_t buffer_offset) {
-    // One z group is laid out exactly like a 3D block-linear image whose depth is the group's
-    // slice count, so the regular unswizzle of such an image yields the group's slices in order.
-    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
-    const Extent2D tile_size = DefaultBlockSize(info.format);
-    const LevelInfo level_info =
-        MakeLevelInfo(info.format, info.size, info.block, info.tile_width_spacing, 1);
-    const Extent3D num_tiles = AdjustTileSize(info.size, tile_size);
-    const Extent3D block = AdjustMipBlockSize(num_tiles, level_info.block, 0, 1);
-    const Extent2D gob = GobSize(bpp_log2, info.block.height, info.tile_width_spacing);
-    const u32 stride_alignment = StrideAlignment(num_tiles, info.block, gob, bpp_log2);
-    const u32 group_slices = ImageSliceGroupSlices(info);
-    UnswizzleTexture(output, input, 1U << bpp_log2, num_tiles.width, num_tiles.height,
-                     group_slices, block.height, block.depth, stride_alignment);
-    return BufferImageCopy{
-        .buffer_offset = buffer_offset,
-        .buffer_size = output.size_bytes(),
-        .buffer_row_length = Common::AlignUp(info.size.width, tile_size.width),
-        .buffer_image_height = Common::AlignUp(info.size.height, tile_size.height),
-        .image_subresource =
+    void Drain(const std::function<void(size_t)>& work, size_t count) {
+        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < count;) {
+            work(i);
+        }
+    }
+
+    void Helper(std::stop_token stop) {
+        u64 seen = 0;
+        while (true) {
+            const std::function<void(size_t)>* work;
+            size_t count;
             {
-                .base_level = 0,
-                .base_layer = 0,
-                .num_layers = 1,
-            },
-        .image_offset = {0, 0, static_cast<s32>(z_start)},
-        .image_extent = {info.size.width, info.size.height, z_count},
-    };
+                std::unique_lock lk{mutex};
+                cv.wait(lk, stop, [&] { return generation != seen; });
+                if (stop.stop_requested()) {
+                    return;
+                }
+                seen = generation;
+                work = task;
+                count = task_count;
+            }
+            Drain(*work, count);
+            std::scoped_lock lk{mutex};
+            if (--active_helpers == 0) {
+                done_cv.notify_one();
+            }
+        }
+    }
+
+    std::mutex run_mutex; ///< One Run at a time.
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    std::condition_variable done_cv;
+    const std::function<void(size_t)>* task = nullptr;
+    size_t task_count = 0;
+    std::atomic<size_t> next{0};
+    size_t active_helpers = 0;
+    u64 generation = 0;
+    std::vector<std::jthread> helpers;
+};
+
+/// Queues one UnswizzleTexture call, split into independent slabs of at least 256 KiB when it is
+/// large enough. A slab is a whole number of swizzle block rows (2D) or block slices (3D), which are
+/// contiguous in both layouts, so the result is the same as one call.
+void AddUnswizzleJobs(std::vector<UnswizzleJob>& jobs, std::span<u8> output,
+                      std::span<const u8> input, u32 bytes_per_pixel, u32 width, u32 height,
+                      u32 depth, u32 block_height, u32 block_depth, u32 stride_alignment) {
+    constexpr u64 MIN_SLAB_BYTES = 256ULL << 10;
+    const u64 host_row = u64{width} * bytes_per_pixel;
+    const bool is_3d = depth > 1;
+    if (host_row * height * depth < 2 * MIN_SLAB_BYTES || (!is_3d && block_depth != 0)) {
+        jobs.push_back({output, input, width, height, depth, block_height, block_depth,
+                        bytes_per_pixel, stride_alignment});
+        return;
+    }
+    const u32 stride = Common::AlignUpLog2(width, stride_alignment) * bytes_per_pixel;
+    const u64 gobs_in_x = Common::DivCeilLog2(stride, GOB_SIZE_X_SHIFT);
+    const u64 row_block_bytes = gobs_in_x << (GOB_SIZE_SHIFT + block_height + block_depth);
+    const u32 rows_per_block = GOB_SIZE_Y << block_height;
+    const u32 unit_extent = is_3d ? 1U << block_depth : rows_per_block;
+    const u32 total_extent = is_3d ? depth : height;
+    const u32 units = Common::DivCeil(total_extent, unit_extent);
+    const u64 guest_unit =
+        is_3d ? u64{Common::DivCeil(height, rows_per_block)} * row_block_bytes : row_block_bytes;
+    const u64 host_unit = host_row * (is_3d ? u64{height} * unit_extent : unit_extent);
+    const u32 units_per_slab =
+        static_cast<u32>((std::max<u64>)(1, Common::DivCeil(MIN_SLAB_BYTES, host_unit)));
+    for (u32 first = 0; first < units; first += units_per_slab) {
+        const u64 guest_offset = first * guest_unit;
+        if (guest_offset >= input.size()) {
+            break;
+        }
+        const u32 extent_begin = first * unit_extent;
+        const u32 extent = (std::min)((first + units_per_slab) * unit_extent, total_extent) -
+                           extent_begin;
+        const u64 host_size = host_row * (is_3d ? u64{height} * extent : extent);
+        jobs.push_back({output.subspan(first * host_unit, host_size), input.subspan(guest_offset),
+                        width, is_3d ? height : extent, is_3d ? extent : 1, block_height,
+                        block_depth, bytes_per_pixel, stride_alignment});
+    }
 }
+
+void RunUnswizzleJobs(std::span<const UnswizzleJob> jobs, u64 total_bytes) {
+    const auto run = [](const UnswizzleJob& job) {
+        UnswizzleTexture(job.output, job.input, job.bytes_per_pixel, job.width, job.height,
+                         job.depth, job.block_height, job.block_depth, job.stride_alignment);
+    };
+    // Below this, handing the slabs to the helpers costs about what it saves.
+    constexpr u64 MIN_PARALLEL_BYTES = 512ULL << 10;
+    if (jobs.size() <= 1 || total_bytes < MIN_PARALLEL_BYTES) {
+        for (const UnswizzleJob& job : jobs) {
+            run(job);
+        }
+        return;
+    }
+    UnswizzlePool::Get().Run(jobs.size(), [&](size_t i) { run(jobs[i]); });
+}
+} // Anonymous namespace
 
 boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::MemoryManager& gpu_memory,
                                                                    GPUVAddr gpu_addr,
@@ -932,6 +1051,15 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
             .image_extent = size,
         }};
     }
+    return UnswizzleBlockLinearImage(info, input, output);
+}
+
+boost::container::small_vector<BufferImageCopy, 16> UnswizzleBlockLinearImage(
+    const ImageInfo& info, std::span<const u8> input, std::span<u8> output,
+    std::optional<s32> only_level) {
+    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const Extent3D size = info.size;
     const LevelInfo level_info = MakeLevelInfo(info);
     const s32 num_layers = info.resources.layers;
     const s32 num_levels = info.resources.levels;
@@ -943,6 +1071,8 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
     size_t guest_offset = 0;
     u32 host_offset = 0;
     boost::container::small_vector<BufferImageCopy, 16> copies(num_levels);
+    std::vector<UnswizzleJob> jobs;
+    u64 total_bytes = 0;
 
     for (s32 level = 0; level < num_levels; ++level) {
         const Extent3D level_size = AdjustMipSize(size, level);
@@ -971,20 +1101,25 @@ boost::container::small_vector<BufferImageCopy, 16> UnswizzleImage(Tegra::Memory
         for (s32 layer = 0; layer < info.resources.layers; ++layer) {
             const std::span<u8> dst = output.subspan(host_offset);
             const std::span<const u8> src = input.subspan(guest_offset + guest_layer_offset);
-            UnswizzleTexture(dst, src, 1U << bpp_log2, num_tiles.width, num_tiles.height,
-                             num_tiles.depth, block.height, block.depth, stride_alignment);
+            if (!only_level || *only_level == level) {
+                AddUnswizzleJobs(jobs, dst, src, 1U << bpp_log2, num_tiles.width,
+                                 num_tiles.height, num_tiles.depth, block.height, block.depth,
+                                 stride_alignment);
+                total_bytes += host_bytes_per_layer;
+            }
             guest_layer_offset += layer_stride;
             host_offset += host_bytes_per_layer;
         }
         guest_offset += level_sizes[level];
     }
+    RunUnswizzleJobs(jobs, total_bytes);
     return copies;
 }
 
 std::optional<boost::container::small_vector<BufferImageCopy, 16>> UnswizzleImageRanges(
     Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
-    u64 guest_size_bytes, std::span<const std::pair<u64, u64>> ranges, std::vector<u8>& output,
-    std::vector<u8>& scratch) {
+    u64 guest_size_bytes, std::span<const std::pair<u64, u64>> ranges,
+    const std::function<std::span<u8>(size_t)>& allocate_output) {
     if (info.type == ImageType::Linear || info.type == ImageType::Buffer ||
         info.resources.levels != 1 || info.resources.layers != 1 || info.num_samples != 1) {
         return std::nullopt;
@@ -1030,10 +1165,20 @@ std::optional<boost::container::small_vector<BufferImageCopy, 16>> UnswizzleImag
     std::ranges::sort(indices);
     indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
 
+    // Runs: consecutive block indices on one row of blocks, each decoded as its own small block
+    // linear texture. Runs are independent, so they are decoded in parallel, straight into the
+    // caller's buffer.
+    struct Run {
+        u64 guest_offset;
+        size_t guest_size;
+        size_t host_offset;
+        size_t host_size;
+        u32 width;
+    };
+    std::vector<Run> runs;
     boost::container::small_vector<BufferImageCopy, 16> copies;
-    output.clear();
+    size_t total_host = 0;
     for (size_t i = 0; i < indices.size();) {
-        // A run: consecutive block indices on one row of blocks.
         const u64 first = indices[i];
         const u64 row = first / blocks_x;
         size_t j = i + 1;
@@ -1048,28 +1193,25 @@ std::optional<boost::container::small_vector<BufferImageCopy, 16>> UnswizzleImag
         const u32 by = static_cast<u32>(row % blocks_y);
         const u32 bz = static_cast<u32>(row / blocks_y);
         const u32 run_width = count * elems_per_block_x;
-        const size_t run_guest = static_cast<size_t>(count * block_bytes);
-        const size_t run_host =
-            (static_cast<size_t>(run_width) * rows_per_block * slices_per_block) << bpp_log2;
-
-        scratch.resize(run_guest);
-        gpu_memory.ReadBlockUnsafe(gpu_addr + first * block_bytes, scratch.data(), run_guest);
-        const size_t host_offset = output.size();
-        output.resize(host_offset + run_host);
-        UnswizzleTexture(std::span<u8>(output).subspan(host_offset, run_host), scratch,
-                         1U << bpp_log2, run_width, rows_per_block, slices_per_block,
-                         block.height, block.depth, gob.width);
-
         // Texels this run covers, clipped to the image (the last row or slice of blocks can
-        // extend past it).
+        // extend past it; a run starting outside it has nothing to upload).
         const u32 x = bx * elems_per_block_x * tile_size.width;
         const u32 y = by * rows_per_block * tile_size.height;
         const u32 z = bz * slices_per_block;
         if (x >= info.size.width || y >= info.size.height || z >= info.size.depth) {
             continue;
         }
+        const size_t run_host =
+            (static_cast<size_t>(run_width) * rows_per_block * slices_per_block) << bpp_log2;
+        runs.push_back(Run{
+            .guest_offset = first * block_bytes,
+            .guest_size = static_cast<size_t>(count * block_bytes),
+            .host_offset = total_host,
+            .host_size = run_host,
+            .width = run_width,
+        });
         copies.push_back(BufferImageCopy{
-            .buffer_offset = host_offset,
+            .buffer_offset = total_host,
             .buffer_size = run_host,
             .buffer_row_length = run_width * tile_size.width,
             .buffer_image_height = rows_per_block * tile_size.height,
@@ -1087,6 +1229,29 @@ std::optional<boost::container::small_vector<BufferImageCopy, 16>> UnswizzleImag
                     (std::min)(slices_per_block, info.size.depth - z),
                 },
         });
+        total_host += run_host;
+    }
+    if (runs.empty()) {
+        return copies;
+    }
+    const std::span<u8> output = allocate_output(total_host);
+    const auto decode = [&](size_t index) {
+        const Run& run = runs[index];
+        thread_local std::vector<u8> scratch;
+        scratch.resize(run.guest_size);
+        gpu_memory.ReadBlockUnsafe(gpu_addr + run.guest_offset, scratch.data(), run.guest_size);
+        UnswizzleTexture(output.subspan(run.host_offset, run.host_size), scratch, 1U << bpp_log2,
+                         run.width, rows_per_block, slices_per_block, block.height, block.depth,
+                         gob.width);
+    };
+    // Below this, handing the runs to the helpers costs about what it saves.
+    constexpr size_t MIN_PARALLEL_BYTES = 512ULL << 10;
+    if (runs.size() <= 1 || total_host < MIN_PARALLEL_BYTES) {
+        for (size_t i = 0; i < runs.size(); ++i) {
+            decode(i);
+        }
+    } else {
+        UnswizzlePool::Get().Run(runs.size(), decode);
     }
     return copies;
 }
@@ -1173,6 +1338,313 @@ std::optional<SparsePageLayout> ComputeSparseLevelLayout(const ImageInfo& info, 
     };
 }
 
+u64 HashBytes(std::span<const u8> bytes) {
+    return XXH3_64bits(bytes.data(), bytes.size());
+}
+
+AstcCacheHashes HashAstcBlocks(const ImageInfo& info, std::span<const u8> unswizzled,
+                               std::span<const BufferImageCopy> copies) {
+    AstcCacheHashes out;
+    out.texture = XXH3_64bits(unswizzled.data(), unswizzled.size_bytes());
+    const u32 num_layers = static_cast<u32>(info.resources.layers);
+    for (const BufferImageCopy& copy : copies) {
+        const size_t layer_bytes = copy.buffer_size / num_layers;
+        auto& level = out.levels.emplace_back();
+        for (u32 layer = 0; layer < num_layers; ++layer) {
+            level.push_back(XXH3_64bits(unswizzled.data() + copy.buffer_offset +
+                                            layer * layer_bytes,
+                                        layer_bytes));
+        }
+    }
+    return out;
+}
+
+namespace {
+/// Valid ASTC never has all-zero or reserved-mode blocks; unwritten or garbage memory does.
+struct AstcBlockScan {
+    bool complete = true;     ///< every block valid
+    bool any_written = false; ///< at least one block not all-zero
+};
+AstcBlockScan ScanAstcBlocks(std::span<const u8> blocks) {
+    AstcBlockScan scan;
+    for (size_t offset = 0; offset + 16 <= blocks.size(); offset += 16) {
+        u64 lo, hi;
+        std::memcpy(&lo, blocks.data() + offset, 8);
+        std::memcpy(&hi, blocks.data() + offset + 8, 8);
+        if (lo == 0 && hi == 0) {
+            scan.complete = false;
+            continue;
+        }
+        scan.any_written = true;
+        const u32 mode = static_cast<u32>(lo & 0x7ff);
+        if ((mode & 0x1ff) == 0x1fc) {
+            continue;
+        }
+        if ((mode & 0xf) == 0 ||
+            ((mode & 3) == 0 && ((mode >> 7) & 3) == 3 && ((mode >> 5) & 3) >= 2)) {
+            scan.complete = false;
+        }
+    }
+    return scan;
+}
+
+/// Hashes one level and layer of a 2D block-linear ASTC texture straight from its guest bytes.
+/// GOB padding may hold leftover memory, so only the image's own blocks count: runs of GOBs the
+/// image covers whole, and the covered blocks of a GOB it covers in part, row by row. The level's
+/// hash is XXH3 over those pieces in memory order (as if they were one buffer).
+struct GuestLevelHash {
+    u64 hash = 0;
+    AstcBlockScan scan;
+};
+GuestLevelHash HashGuestLevel(std::span<const u8> src, u32 width, u32 height, u32 block_height,
+                              u32 stride_alignment, bool scan_blocks,
+                              bool hash_blocks) {
+    static constexpr u32 BytesPerBlock = 16;
+    const u32 width_bytes = width * BytesPerBlock;
+    const u32 stride = Common::AlignUpLog2(width, stride_alignment) * BytesPerBlock;
+    const u32 gobs_x = Common::DivCeilLog2(stride, Tegra::Texture::GOB_SIZE_X_SHIFT);
+    const u32 gobs_per_block = 1U << block_height;
+    const u32 block_rows =
+        Common::DivCeilLog2(height, block_height + Tegra::Texture::GOB_SIZE_Y_SHIFT);
+    GuestLevelHash result;
+    XXH3_state_t state;
+    XXH3_64bits_reset(&state);
+    const auto digest = [&] { return XXH3_64bits_digest(&state); };
+    std::array<u8, Tegra::Texture::GOB_SIZE> partial;
+    size_t run_begin = 0;
+    size_t run_end = 0;
+    const auto add_piece = [&](std::span<const u8> bytes) {
+        if (hash_blocks) {
+            XXH3_64bits_update(&state, bytes.data(), bytes.size());
+        }
+        if (scan_blocks) {
+            const AstcBlockScan scan = ScanAstcBlocks(bytes);
+            result.scan.complete &= scan.complete;
+            result.scan.any_written |= scan.any_written;
+        }
+    };
+    const auto flush_run = [&] {
+        if (run_end > run_begin) {
+            add_piece(src.subspan(run_begin, run_end - run_begin));
+        }
+        run_begin = run_end = 0;
+    };
+    // Only scanning: the level is settled once it has an invalid and a written block, and runs are
+    // scanned in bounded pieces so that can show before a long run ends.
+    static constexpr size_t ScanPieceBytes = 64 * 1024;
+    const auto settled = [&] {
+        return !hash_blocks && !result.scan.complete && result.scan.any_written;
+    };
+    size_t offset = 0;
+    for (u32 block_row = 0; block_row < block_rows; ++block_row) {
+        for (u32 gob_x = 0; gob_x < gobs_x; ++gob_x) {
+            for (u32 gob_y = 0; gob_y < gobs_per_block;
+                 ++gob_y, offset += Tegra::Texture::GOB_SIZE) {
+                if (settled()) {
+                    return result;
+                }
+                const u32 row = ((block_row << block_height) + gob_y) * Tegra::Texture::GOB_SIZE_Y;
+                const u32 x = gob_x * Tegra::Texture::GOB_SIZE_X;
+                const u32 rows = row < height ? std::min(Tegra::Texture::GOB_SIZE_Y, height - row) : 0;
+                const u32 cols = x < width_bytes ? std::min(Tegra::Texture::GOB_SIZE_X, width_bytes - x) : 0;
+                if (offset + Tegra::Texture::GOB_SIZE > src.size()) {
+                    flush_run();
+                    result.scan.complete = false;
+                    result.hash = digest();
+                    return result;
+                }
+                if (rows == Tegra::Texture::GOB_SIZE_Y && cols == Tegra::Texture::GOB_SIZE_X) {
+                    if (run_end != offset || (!hash_blocks && run_end - run_begin >= ScanPieceBytes)) {
+                        flush_run();
+                        run_begin = offset;
+                    }
+                    run_end = offset + Tegra::Texture::GOB_SIZE;
+                    continue;
+                }
+                flush_run();
+                if (rows == 0 || cols == 0) {
+                    continue;
+                }
+                // The covered blocks of a partly covered GOB, in row order.
+                size_t size = 0;
+                for (u32 y = 0; y < rows; ++y) {
+                    for (u32 bx = 0; bx < cols; bx += BytesPerBlock) {
+                        const u32 in_gob = (bx & 15) | ((bx >> 4) & 1) << 5 | ((bx >> 5) & 1) << 8 |
+                                           (y & 1) << 4 | ((y >> 1) & 1) << 6 | ((y >> 2) & 1) << 7;
+                        std::memcpy(partial.data() + size, src.data() + offset + in_gob,
+                                    BytesPerBlock);
+                        size += BytesPerBlock;
+                    }
+                }
+                add_piece(std::span<const u8>(partial.data(), size));
+            }
+        }
+    }
+    flush_run();
+    result.hash = digest();
+    return result;
+}
+} // Anonymous namespace
+
+std::optional<AstcTextureAnalysis> AnalyzeAstcGuest(const ImageInfo& info,
+                                                    std::span<const u8> guest,
+                                                    std::optional<s32> only_level,
+                                                    bool scan_blocks,
+                                                    bool hash_blocks) {
+    if (!IsPixelFormatASTC(info.format) || info.type != ImageType::e2D || info.num_samples != 1 ||
+        info.size.depth != 1) {
+        return std::nullopt;
+    }
+    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const s32 num_levels = info.resources.levels;
+    const std::array level_sizes = CalculateLevelSizes(level_info, num_levels);
+    const Extent2D gob = GobSize(bpp_log2, info.block.height, info.tile_width_spacing);
+    const u32 layer_size = CalculateLevelBytes(level_sizes, num_levels);
+    const u32 layer_stride = AlignLayerSize(layer_size, info.size, level_info.block,
+                                            tile_size.height, info.tile_width_spacing);
+    AstcTextureAnalysis analysis;
+    size_t guest_offset = 0;
+    for (s32 level = 0; level < num_levels; ++level) {
+        const Extent3D num_tiles = AdjustTileSize(AdjustMipSize(info.size, level), tile_size);
+        const Extent3D block =
+            AdjustMipBlockSize(num_tiles, level_info.block, level, level_info.num_levels);
+        const u32 stride_alignment = StrideAlignment(num_tiles, info.block, gob, bpp_log2);
+        AstcLevelState& state = analysis.levels.emplace_back();
+        state.complete = true;
+        if (only_level && *only_level != level) {
+            guest_offset += level_sizes[level];
+            continue;
+        }
+        for (s32 layer = 0; layer < info.resources.layers; ++layer) {
+            const size_t begin = guest_offset + size_t{layer_stride} * layer;
+            const std::span<const u8> src =
+                begin < guest.size() ? guest.subspan(begin) : std::span<const u8>{};
+            const GuestLevelHash level_hash =
+                HashGuestLevel(src, num_tiles.width, num_tiles.height, block.height,
+                               stride_alignment, scan_blocks, hash_blocks);
+            state.layer_hashes.push_back(level_hash.hash);
+            state.complete &= level_hash.scan.complete;
+            state.any_written |= level_hash.scan.any_written;
+        }
+        guest_offset += level_sizes[level];
+    }
+    return analysis;
+}
+
+GuestLevelLayout CalculateGuestLevelLayout(const ImageInfo& info) {
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const s32 num_levels = info.resources.levels;
+    const std::array level_sizes = CalculateLevelSizes(level_info, num_levels);
+    const u32 layer_size = CalculateLevelBytes(level_sizes, num_levels);
+    GuestLevelLayout layout;
+    layout.layer_stride = AlignLayerSize(layer_size, info.size, level_info.block,
+                                         tile_size.height, info.tile_width_spacing);
+    u64 offset = 0;
+    for (s32 level = 0; level < num_levels; ++level) {
+        layout.level_offsets.push_back(offset);
+        layout.level_sizes.push_back(level_sizes[level]);
+        offset += level_sizes[level];
+    }
+    return layout;
+}
+
+AstcTextureAnalysis AnalyzeAstcTexture(const ImageInfo& info, std::span<const u8> guest) {
+    AstcTextureAnalysis analysis;
+    // Reused between calls: every byte is overwritten, so a fresh zero-filled buffer per texture
+    // would only cost time.
+    thread_local std::vector<u8> scratch;
+    const size_t unswizzled_size = CalculateUnswizzledSizeBytes(info);
+    if (scratch.size() < unswizzled_size) {
+        scratch.clear(); // nothing to keep: growing shouldn't copy the old contents
+        scratch.resize(unswizzled_size);
+    }
+    const std::span<u8> unswizzled(scratch.data(), unswizzled_size);
+    const auto copies = UnswizzleBlockLinearImage(info, guest, unswizzled);
+    if (const size_t end = copies.back().buffer_offset + copies.back().buffer_size;
+        end < unswizzled_size) {
+        std::memset(unswizzled.data() + end, 0, unswizzled_size - end);
+    }
+    std::vector<AstcLevelState>& levels = analysis.levels;
+    const u32 num_layers = static_cast<u32>(info.resources.layers);
+    for (const BufferImageCopy& copy : copies) {
+        const std::span<const u8> blocks(unswizzled.data() + copy.buffer_offset, copy.buffer_size);
+        const AstcBlockScan scan = ScanAstcBlocks(blocks);
+        auto& state = levels.emplace_back(AstcLevelState{.complete = scan.complete,
+                                                         .any_written = scan.any_written});
+        const size_t layer_bytes = copy.buffer_size / num_layers;
+        for (u32 layer = 0; layer < num_layers; ++layer) {
+            state.layer_hashes.push_back(XXH3_64bits(blocks.data() + layer * layer_bytes,
+                                                     layer_bytes));
+        }
+    }
+    return analysis;
+}
+
+AstcCacheHashes HashAstcTexture(const ImageInfo& info, std::span<const u8> guest) {
+    std::vector<u8> unswizzled(CalculateUnswizzledSizeBytes(info));
+    const auto copies = UnswizzleBlockLinearImage(info, guest, unswizzled);
+    return HashAstcBlocks(info, unswizzled, copies);
+}
+
+bool ReadFeedbackEnabled() {
+    static const bool off = [] {
+        const char* const env = std::getenv("EDEN_READ_FEEDBACK");
+        return env != nullptr && std::string_view{env} == "off";
+    }();
+    return !off && !BcnExportDir().empty();
+}
+
+bool ReadFeedbackDiag() {
+    static const bool enabled = [] {
+        const char* const env = std::getenv("EDEN_READ_FEEDBACK");
+        return env != nullptr && *env != '0' && std::string_view{env} != "off";
+    }();
+    return enabled;
+}
+
+bool ReadFeedbackWithoutEarlyAndLateTests() {
+    static const bool late = [] {
+        const char* const env = std::getenv("EDEN_READ_FEEDBACK");
+        return env != nullptr && std::string_view{env} == "late";
+    }();
+    return late;
+}
+
+bool ReadFeedbackAssumeRead() {
+    static const bool all = [] {
+        const char* const env = std::getenv("EDEN_READ_FEEDBACK");
+        return env != nullptr && std::string_view{env} == "all";
+    }();
+    return all;
+}
+
+void WriteAstcGuestExport(const ImageInfo& info, std::span<const u8> guest, u64 key,
+                          const std::string& dir) {
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path base = std::filesystem::path(dir) / std::format("{:016x}", key);
+    const std::string json = std::format(
+        "{{\n  \"hash\": \"{:016x}\",\n  \"hash_algorithm\": \"xxh3\",\n"
+        "  \"key\": \"unswizzled ASTC blocks, XXH3\",\n"
+        "  \"layout\": \"Eden ImageInfo; data is the block-linear guest memory\",\n"
+        "  \"eden_format\": {},\n  \"type\": {},\n  \"width\": {},\n  \"height\": {},\n"
+        "  \"depth\": {},\n  \"levels\": {},\n  \"layers\": {},\n  \"block_width\": {},\n"
+        "  \"block_height\": {},\n  \"block_depth\": {},\n  \"tile_width_spacing\": {},\n"
+        "  \"layer_stride\": {},\n  \"maybe_unaligned_layer_stride\": {},\n"
+        "  \"guest_size\": {}\n}}\n",
+        key, static_cast<u32>(info.format), static_cast<u32>(info.type), info.size.width,
+        info.size.height, info.size.depth, info.resources.levels, info.resources.layers,
+        info.block.width, info.block.height, info.block.depth, info.tile_width_spacing,
+        info.layer_stride, info.maybe_unaligned_layer_stride, guest.size());
+    // The data first and the JSON last, so a reader never sees a JSON without its data.
+    std::ofstream(base.string() + ".astc", std::ios::binary)
+        .write(reinterpret_cast<const char*>(guest.data()),
+               static_cast<std::streamsize>(guest.size()));
+    std::ofstream(base.string() + ".astc.json") << json;
+}
+
 void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8> output,
                   std::span<BufferImageCopy> copies) {
     u32 output_offset = 0;
@@ -1206,14 +1678,9 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
         } else if (astc) {
             // BC1 uses 0.5 bytes per texel
             // BC3 uses 1 byte per texel
-            // eden-kledd: BC7 is the same size as BC3 but much closer to the original quality
-            const auto compress =
-                recompression_setting == Settings::AstcRecompression::Bc1
-                    ? Tegra::Texture::BCN::CompressBC1
-                    : ((recompression_setting == Settings::AstcRecompression::Bc7 ||
-                        recompression_setting == Settings::AstcRecompression::Bc7Cpu)
-                           ? Tegra::Texture::BCN::CompressBC7
-                           : Tegra::Texture::BCN::CompressBC3);
+            const auto compress = recompression_setting == Settings::AstcRecompression::Bc1
+                                      ? Tegra::Texture::BCN::CompressBC1
+                                      : Tegra::Texture::BCN::CompressBC3;
             const auto bpp_div = recompression_setting == Settings::AstcRecompression::Bc1 ? 2 : 1;
 
             const u32 plane_dim = copy.image_extent.width * copy.image_extent.height;
@@ -1372,6 +1839,76 @@ bool IsBlockLinearSizeCompatible(const ImageInfo& lhs, const ImageInfo& rhs, u32
         const Extent3D rhs_size = BlockLinearAlignedSize(rhs, rhs_level);
         return lhs_size.width == rhs_size.width && lhs_size.height == rhs_size.height;
     }
+}
+
+std::optional<std::vector<std::pair<u64, u64>>> UncoveredBlockRanges(
+    const ImageInfo& info, std::span<const TexelRect> covered) {
+    if (info.type != ImageType::e2D || info.resources.levels != 1 ||
+        info.resources.layers != 1 || info.num_samples != 1) {
+        return std::nullopt;
+    }
+    // The swizzle blocks as UnswizzleImageRanges walks them: one GOB wide, 8 << block.height
+    // rows of tiles high, in rows of blocks_x.
+    const u32 bpp_log2 = BytesPerBlockLog2(info.format);
+    const Extent2D tile_size = DefaultBlockSize(info.format);
+    const LevelInfo level_info = MakeLevelInfo(info);
+    const Extent3D num_tiles = AdjustTileSize(info.size, tile_size);
+    const Extent3D block = AdjustMipBlockSize(num_tiles, level_info.block, 0, 1);
+    if (block.depth != 0) {
+        return std::nullopt;
+    }
+    const u32 elems_per_block_x = GOB_SIZE_X >> bpp_log2;
+    const u32 rows_per_block = GOB_SIZE_Y << block.height;
+    const u64 block_bytes = u64{GOB_SIZE} << block.height;
+    const u64 blocks_x = Common::AlignUpLog2(
+        Common::DivCeil(u64{num_tiles.width} << bpp_log2, u64{GOB_SIZE_X}),
+        info.tile_width_spacing);
+    const u64 blocks_y = Common::DivCeil(u64{num_tiles.height}, u64{rows_per_block});
+    const u32 block_w = elems_per_block_x * tile_size.width;
+    const u32 block_h = rows_per_block * tile_size.height;
+    std::vector<std::pair<u64, u64>> ranges;
+    for (u64 by = 0; by < blocks_y; ++by) {
+        for (u64 bx = 0; bx < blocks_x; ++bx) {
+            // The block's texels inside the image (blocks past the right or bottom edge are
+            // padding: covered when what the image has of them is).
+            const u32 x0 = static_cast<u32>(bx * block_w);
+            const u32 y0 = static_cast<u32>(by * block_h);
+            const u32 x1 = (std::min)(x0 + block_w, info.size.width);
+            const u32 y1 = (std::min)(y0 + block_h, info.size.height);
+            const bool is_covered =
+                x0 >= x1 || y0 >= y1 || std::ranges::any_of(covered, [&](const TexelRect& rect) {
+                    return rect.x0 <= x0 && rect.y0 <= y0 && rect.x1 >= x1 && rect.y1 >= y1;
+                });
+            if (is_covered) {
+                continue;
+            }
+            const u64 begin = (by * blocks_x + bx) * block_bytes;
+            if (!ranges.empty() && ranges.back().second == begin) {
+                ranges.back().second = begin + block_bytes;
+            } else {
+                ranges.emplace_back(begin, begin + block_bytes);
+            }
+        }
+    }
+    return ranges;
+}
+
+bool IsSameLayoutAsLevel(const ImageInfo& image, u32 level, const ImageInfo& single) noexcept {
+    if (image.type != ImageType::e2D || single.type != ImageType::e2D ||
+        image.format != single.format || image.num_samples != single.num_samples ||
+        single.resources.levels != 1 || single.resources.layers != 1 ||
+        level >= static_cast<u32>(image.resources.levels)) {
+        return false;
+    }
+    const LevelInfo image_levels = MakeLevelInfo(image);
+    const LevelInfo single_levels = MakeLevelInfo(single);
+    const Extent3D image_shift = TileShift(image_levels, level);
+    const Extent3D single_shift = TileShift(single_levels, 0);
+    const Extent3D image_tiles = LevelTiles(image_levels, level);
+    const Extent3D single_tiles = LevelTiles(single_levels, 0);
+    return image_shift.width == single_shift.width && image_shift.height == single_shift.height &&
+           image_shift.depth == single_shift.depth && image_tiles.width == single_tiles.width &&
+           image_tiles.height == single_tiles.height && image_tiles.depth == single_tiles.depth;
 }
 
 bool IsBlockLinearSizeCompatibleBPPRelaxed(const ImageInfo& lhs, const ImageInfo& rhs,
@@ -1554,7 +2091,7 @@ void DeduceBlitImages(ImageInfo& dst_info, ImageInfo& src_info, const ImageBase*
 }
 
 u32 MapSizeBytes(const ImageBase& image) {
-    if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
+    if (True(image.flags & ImageFlagBits::AcceleratedUpload) || image.unswizzle_on_gpu) {
         return image.guest_size_bytes;
     } else if (True(image.flags & ImageFlagBits::Converted)) {
         return image.converted_size_bytes;

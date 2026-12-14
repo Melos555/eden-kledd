@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include <variant>
 #include <vector>
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -59,12 +61,18 @@ public:
         return upload_start;
     }
 
-    void AddSampledImage(VkImageView image_view, VkSampler sampler) {
-        *(payload_cursor++) = VkDescriptorImageInfo{
+    /// Leaves entries unwritten (descriptors the update doesn't read).
+    void Skip(size_t count) noexcept {
+        payload_cursor += count;
+    }
+
+    VkDescriptorImageInfo& AddSampledImage(VkImageView image_view, VkSampler sampler) {
+        *payload_cursor = VkDescriptorImageInfo{
             .sampler = sampler,
             .imageView = image_view,
             .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
         };
+        return (payload_cursor++)->image;
     }
 
     void AddImage(VkImageView image_view) {
@@ -114,15 +122,22 @@ public:
     }
 
 private:
+    /// The ring is reused region by region; each region's previous contents must have been read.
+    static constexpr size_t RING_REGIONS = FRAMES_IN_FLIGHT * 4;
+
     const Device& device;
     const size_t frame_payload_size;
     const bool supports_descriptor_buffer;
     bool use_descriptor_buffer{false};
-    size_t frame_index{0};
     DescriptorUpdateEntry* payload_cursor = nullptr;
-    DescriptorUpdateEntry* payload_start = nullptr;
     const DescriptorUpdateEntry* upload_start = nullptr;
     std::vector<DescriptorUpdateEntry> payload;
+    size_t region_size{};
+    /// Ring positions count entries handed out since creation (lap_base + index in payload).
+    u64 lap_base{};
+    u64 next_region_start{};
+    /// Every entry before this position has been read by the scheduler's worker.
+    std::atomic<u64> recorded_position{};
 };
 
 // TODO: should these be separate classes instead?

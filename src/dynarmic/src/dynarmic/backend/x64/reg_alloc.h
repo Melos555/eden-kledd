@@ -9,6 +9,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <functional>
 #include <optional>
 
@@ -69,6 +70,9 @@ public:
     void AddValue(HostLoc loc, IR::Inst* inst) noexcept;
     /// Checks if the given instruction is in our values set
     /// SAFETY: Const is casted away, irrelevant since this is only used for checking
+    [[nodiscard]] bool HasValues() const noexcept {
+        return !values.empty();
+    }
     [[nodiscard]] bool ContainsValue(const IR::Inst* inst) const noexcept {
         return std::find(values.begin(), values.end(), inst) != values.end();
     }
@@ -201,8 +205,12 @@ public:
     void ReleaseStackSpace(BlockOfCode& code, const size_t stack_space) noexcept;
 
     inline void EndOfAllocScope() noexcept {
-        for (auto& iter : hostloc_info)
-            iter.ReleaseAll();
+        // ReleaseAll is idempotent, so only locations touched since the last scope need it.
+        for (size_t word = 0; word < touched_locs.size(); ++word) {
+            for (u64 bits = touched_locs[word]; bits != 0; bits &= bits - 1)
+                hostloc_info[word * 64 + std::countr_zero(bits)].ReleaseAll();
+            touched_locs[word] = 0;
+        }
     }
     inline void AssertNoMoreUses() noexcept {
         ASSERT(std::all_of(hostloc_info.begin(), hostloc_info.end(), [](const auto& i) noexcept { return i.IsEmpty(); }));
@@ -235,6 +243,7 @@ private:
 
     inline HostLocInfo& LocInfo(const HostLoc loc) noexcept {
         DEBUG_ASSERT(loc != HostLoc::RSP && loc != ABI_JIT_PTR);
+        touched_locs[size_t(loc) / 64] |= u64(1) << (size_t(loc) % 64);
         return hostloc_info[size_t(loc)];
     }
     inline const HostLocInfo& LocInfo(const HostLoc loc) const noexcept {
@@ -247,6 +256,14 @@ private:
 
 //data
     alignas(64) std::array<HostLocInfo, NonSpillHostLocCount + SpillCount> hostloc_info;
+    /// Locations handed out by LocInfo (so possibly modified) since the last EndOfAllocScope.
+    std::array<u64, (NonSpillHostLocCount + SpillCount + 63) / 64> touched_locs{};
+    /// A superset of the locations holding values (set when one may gain values, cleared when
+    /// ValueLocation finds it empty), so lookups skip the empty ones.
+    mutable std::array<u64, (NonSpillHostLocCount + SpillCount + 63) / 64> occupied_locs{};
+    void MarkOccupied(HostLoc loc) noexcept {
+        occupied_locs[size_t(loc) / 64] |= u64{1} << (size_t(loc) % 64);
+    }
     std::bitset<32> gpr_order;
     std::bitset<32> xmm_order;
     size_t reserved_stack_space = 0;

@@ -156,6 +156,8 @@
     <addaction name="action_Show_Filter_Bar"/>
     <addaction name="action_Show_Status_Bar"/>
     <addaction name="action_Show_Performance_Overlay"/>
+    <addaction name="action_Show_Controller_Overlay"/>
+    <addaction name="action_Show_Controller_Hints"/>
     <addaction name="action_Post_Processing_Shaders"/>
     <addaction name="separator"/>
     <addaction name="menu_Reset_Window_Size"/>
@@ -234,6 +236,7 @@
     <addaction name="menu_Create_Shortcuts"/>
     <addaction name="separator"/>
     <addaction name="action_Capture_Screenshot"/>
+    <addaction name="action_Log_Thread_States"/>
     <addaction name="menuTAS"/>
    </widget>
    <widget class="QMenu" name="menu_Help">
@@ -419,6 +422,14 @@
   <action name="action_Open_UserHandbook">
    <property name="text">
     <string>&amp;User Handbook</string>
+   </property>
+  </action>
+  <action name="action_Log_Thread_States">
+   <property name="text">
+    <string>Log &amp;Thread States</string>
+   </property>
+   <property name="toolTip">
+    <string>Writes what every thread is doing to the log, for reporting a freeze</string>
    </property>
   </action>
   <action name="action_Capture_Screenshot">
@@ -612,6 +623,22 @@
    </property>
    <property name="text">
     <string>Show &amp;Performance Overlay</string>
+   </property>
+  </action>
+  <action name="action_Show_Controller_Overlay">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Show &amp;Controller Overlay</string>
+   </property>
+  </action>
+  <action name="action_Show_Controller_Hints">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Show Controller &amp;Hints</string>
    </property>
   </action>
   <action name="action_Post_Processing_Shaders">

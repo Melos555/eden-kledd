@@ -149,6 +149,11 @@ void Swapchain::Create(
         return;
     }
 
+    if (swapchain) {
+        // Submissions and presents may still wait on or signal the old semaphores, and the
+        // presentation engine may still hold the old images.
+        WaitForQueues();
+    }
     Destroy();
 
     CreateSwapchain(capabilities);
@@ -211,7 +216,10 @@ bool Swapchain::AcquireNextImage() {
 
     resource_ticks[image_index] = scheduler.CurrentTick();
 
-    return is_suboptimal || is_outdated;
+    // Only an out-of-date swapchain acquired nothing. A suboptimal one did acquire an image and
+    // its semaphore is being signalled: present it, and NeedsRecreation() rebuilds before the
+    // next frame instead of destroying both while in use.
+    return is_outdated;
 }
 
 void Swapchain::Present(VkSemaphore render_semaphore) {
@@ -356,6 +364,14 @@ void Swapchain::CreateSemaphores() {
     render_semaphores.resize(image_count);
     std::ranges::generate(render_semaphores,
                           [this] { return device.GetLogical().CreateSemaphore(); });
+}
+
+void Swapchain::WaitForQueues() {
+    std::scoped_lock lock{scheduler.submit_mutex};
+    void(device.GetGraphicsQueue().WaitIdle());
+    if (device.GetPresentFamily() != device.GetGraphicsFamily()) {
+        void(device.GetPresentQueue().WaitIdle());
+    }
 }
 
 void Swapchain::Destroy() {

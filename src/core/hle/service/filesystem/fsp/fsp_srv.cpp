@@ -34,6 +34,7 @@
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
 #include "core/hle/service/filesystem/fsp/fs_i_multi_commit_manager.h"
+#include "core/hle/service/filesystem/fsp/romfs_read_hints.h"
 #include "core/hle/service/filesystem/fsp/fs_i_save_data_info_reader.h"
 #include "core/hle/service/filesystem/fsp/fs_i_storage.h"
 #include "core/hle/service/filesystem/fsp/fsp_srv.h"
@@ -476,6 +477,9 @@ Result FSP_SRV::OpenDataFileSystemByCurrentProcess(OutInterface<IFileSystem> out
 
         romfs = current_romfs;
     }
+    if (!romfs_hints) {
+        romfs_hints = RomFsReadHints::Create(romfs);
+    }
 
     auto extracted_romfs = FileSys::ExtractRomFS(romfs);
     if (!extracted_romfs) {
@@ -484,7 +488,8 @@ Result FSP_SRV::OpenDataFileSystemByCurrentProcess(OutInterface<IFileSystem> out
     }
 
     *out_interface = std::make_shared<IFileSystem>(
-        system, extracted_romfs, SizeGetter::FromStorageId(fsc, FileSys::StorageId::NandUser));
+        system, extracted_romfs, SizeGetter::FromStorageId(fsc, FileSys::StorageId::NandUser),
+        romfs_hints);
 
     R_SUCCEED();
 }
@@ -502,8 +507,11 @@ Result FSP_SRV::OpenDataStorageByCurrentProcess(OutInterface<IStorage> out_inter
 
         romfs = current_romfs;
     }
+    if (!romfs_hints) {
+        romfs_hints = RomFsReadHints::Create(romfs);
+    }
 
-    *out_interface = std::make_shared<IStorage>(system, romfs);
+    *out_interface = std::make_shared<IStorage>(system, romfs, romfs_hints);
 
     R_SUCCEED();
 }
@@ -562,7 +570,11 @@ Result FSP_SRV::OpenDataStorageWithProgramIndex(OutInterface<IStorage> out_inter
         R_RETURN(ResultUnknown);
     }
 
-    *out_interface = std::make_shared<IStorage>(system, std::move(patched_romfs));
+    std::shared_ptr<RomFsReadHints>& hints = program_index_hints[program_index];
+    if (!hints) {
+        hints = RomFsReadHints::Create(patched_romfs);
+    }
+    *out_interface = std::make_shared<IStorage>(system, std::move(patched_romfs), hints);
 
     R_SUCCEED();
 }

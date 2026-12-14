@@ -130,11 +130,21 @@ void PatchPointSize(IR::Block& block, IR::Inst& inst) {
     return IR::U32{ir.Select(is_scaled, scaled_value, value)};
 }
 
+/// Whether the texture an instruction reads is rescaled: per element for arrays (the GPU texture
+/// table knows each element's), per descriptor otherwise.
+IR::U1 IsTextureScaled(IR::IREmitter& ir, const IR::Inst& inst, const IR::TextureInstInfo& info) {
+    const IR::Value element{inst.Arg(0)};
+    if (element.IsEmpty()) {
+        return ir.IsTextureScaled(ir.Imm32(info.descriptor_index));
+    }
+    return ir.IsTextureElementScaled(ir.Imm32(info.descriptor_index), IR::U32{element});
+}
+
 void PatchImageQueryDimensions(IR::Block& block, IR::Inst& inst) {
     const auto it{IR::Block::InstructionList::s_iterator_to(inst)};
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     const auto info{inst.Flags<IR::TextureInstInfo>()};
-    const IR::U1 is_scaled{ir.IsTextureScaled(ir.Imm32(info.descriptor_index))};
+    const IR::U1 is_scaled{IsTextureScaled(ir, inst, info)};
     switch (info.type) {
     case TextureType::Color2D:
     case TextureType::ColorArray2D:
@@ -249,7 +259,7 @@ void SubScaleImageFetch(IR::Block& block, IR::Inst& inst) {
     if (!IsTextureTypeRescalable(info.type)) {
         return;
     }
-    const IR::U1 is_scaled{ir.IsTextureScaled(ir.Imm32(info.descriptor_index))};
+    const IR::U1 is_scaled{IsTextureScaled(ir, inst, info)};
     SubScaleCoord(ir, inst, is_scaled);
     // Scale ImageFetch offset
     ScaleIntegerOffsetComposite(ir, inst, is_scaled, 2);
@@ -271,7 +281,7 @@ void PatchImageFetch(IR::Block& block, IR::Inst& inst) {
     if (!IsTextureTypeRescalable(info.type)) {
         return;
     }
-    const IR::U1 is_scaled{ir.IsTextureScaled(ir.Imm32(info.descriptor_index))};
+    const IR::U1 is_scaled{IsTextureScaled(ir, inst, info)};
     ScaleIntegerComposite(ir, inst, is_scaled, 1);
     // Scale ImageFetch offset
     ScaleIntegerOffsetComposite(ir, inst, is_scaled, 2);

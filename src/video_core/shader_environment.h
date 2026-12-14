@@ -59,6 +59,12 @@ public:
 
     [[nodiscard]] bool CanBeSerialized() const noexcept;
 
+    /// Whether the program's code (as cached at the draw) holds an instruction that can write
+    /// memory visible outside the draw: global or surface stores and atomics. A translated program
+    /// without such instructions has no side effects (GraphicsPipeline::HasSideEffects), so this
+    /// answers that before translation, conservatively (unreachable code counts too).
+    [[nodiscard]] bool CodeMayWriteMemory() const;
+
     [[nodiscard]] u64 CalculateHash() const;
 
     void Dump(u64 pipeline_hash, u64 shader_hash) override;
@@ -125,8 +131,64 @@ public:
     std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32 bank, u32 offset) override;
 
 private:
+    friend class GraphicsSnapshotEnvironment;
+
     Tegra::Engines::Maxwell3D* maxwell3d{};
     size_t stage_index{};
+};
+
+/// A GraphicsEnvironment's answers from a copy of the guest state they come from (the stage's
+/// bound constant buffers, the texture header table, the registers and HLE replacements
+/// translation reads), taken on the GPU thread at the draw: translating from it gives what
+/// translating at the draw gives, on any thread and at any later time.
+class GraphicsSnapshotEnvironment final : public GenericEnvironment {
+public:
+    /// `env` as GetGraphicsEnvironments made it (code analyzed), before translation.
+    /// flush_texture_headers: flush GPU-written memory of the texture header table first, as the
+    /// environment's own texture reads do (false only for measurements that must not change
+    /// what the GPU thread does).
+    /// shared_texture_headers: the texture header table another stage's snapshot of the same
+    /// draw copied (same table: taken from the draw's state), instead of copying it again.
+    explicit GraphicsSnapshotEnvironment(
+        const GraphicsEnvironment& env, bool flush_texture_headers = true,
+        std::shared_ptr<const std::vector<u8>> shared_texture_headers = nullptr);
+    ~GraphicsSnapshotEnvironment() override = default;
+
+    [[nodiscard]] const std::shared_ptr<const std::vector<u8>>& TextureHeaders() const noexcept {
+        return texture_headers;
+    }
+
+    u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
+    Shader::TextureType ReadTextureType(u32 handle) override;
+    Shader::TexturePixelFormat ReadTexturePixelFormat(u32 handle) override;
+    bool IsTexturePixelFormatInteger(u32 handle) override;
+    u32 ReadViewportTransformState() override;
+    std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32 bank, u32 offset) override;
+
+    /// Bytes copied from guest memory.
+    [[nodiscard]] size_t SnapshotBytes() const noexcept;
+    /// Whether translation read instructions outside the code copied at the draw (read live).
+    [[nodiscard]] bool ReadUnboundInstructions() const noexcept {
+        return has_unbound_instructions;
+    }
+
+private:
+    Tegra::Texture::TICEntry ReadSnapshotTexture(u32 raw) const;
+
+    struct ConstBuffer {
+        u32 size{};
+        bool enabled{};
+        std::vector<u8> data; ///< size bytes, and the word a read at size - 1 reaches past it
+    };
+    std::array<ConstBuffer, Tegra::Engines::Maxwell3D::Regs::MaxConstBuffers> const_buffers;
+    /// (limit + 1) entries of the texture header table, shared by the draw's stage snapshots.
+    std::shared_ptr<const std::vector<u8>> texture_headers;
+    GPUVAddr texture_header_address{};
+    u32 texture_header_limit{};
+    bool via_header_index{};
+    u32 viewport_scale_offset_enabled{};
+    ::Common::unordered_map<u64, Tegra::Engines::Maxwell3D::HLEReplacementAttributeType>
+        replace_table;
 };
 
 class ComputeEnvironment final : public GenericEnvironment {

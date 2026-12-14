@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -234,6 +237,66 @@ spv::ExecutionMode ExecutionMode(TessSpacing spacing) {
     throw InvalidArgument("Tessellation spacing {}", spacing);
 }
 
+/// Whether the guest shader itself writes memory (storage buffers, images, global memory).
+bool WritesGuestMemory(const Info& info) {
+    const auto written = [](const auto& descriptors) {
+        return std::ranges::any_of(descriptors, [](const auto& desc) { return desc.is_written; });
+    };
+    return info.stores_global_memory || written(info.storage_buffers_descriptors) ||
+           written(info.image_buffer_descriptors) || written(info.image_descriptors);
+}
+
+/// A fragment shader that writes memory has its depth and stencil tests moved after it (Vulkan
+/// spec, "Fragment Operations"), so with read feedback every occluded fragment would be shaded.
+/// When the feedback store is the shader's only memory write, keep the tests before it:
+/// - EarlyFragmentTests when the tests' results can't depend on the shader (no discard, alpha
+///   test, coverage or depth output): identical results; occluded fragments simply don't report.
+/// - otherwise EarlyAndLateFragmentTestsAMD (no depth output): the early tests only reject, the
+///   late ones still apply the shader's discard and coverage. A fragment that read a texture and
+///   then discarded reports the read, which it did make.
+/// Read feedback fragment shaders by the depth tests they keep, logged as they're compiled: what
+/// feedback costs depends on how many must run late tests (no early tests for discarding shaders
+/// without VK_AMD_shader_early_and_late_fragment_tests).
+void CountReadFeedbackShader(int path) {
+    static constexpr std::array names{"unchanged", "early", "early and late", "late"};
+    static std::array<std::atomic<u64>, 4> counts{};
+    const u64 count{++counts[path]};
+    if (std::has_single_bit(count)) {
+        LOG_INFO(Shader_SPIRV,
+                 "Read feedback fragment shaders: {} unchanged (late tests anyway, or forced early) "
+                 "| {} early tests | {} early and late tests | {} late tests only (the costly "
+                 "case; {} so far)",
+                 counts[0].load(), counts[1].load(), counts[2].load(), counts[3].load(),
+                 names[path]);
+    }
+}
+
+void KeepEarlyTestsWithReadFeedback(const IR::Program& program, EmitContext& ctx, Id main) {
+    const Info& info{program.info};
+    if (!info.uses_read_feedback || ctx.runtime_info.omit_read_feedback_stores) {
+        return; // no stores: the driver keeps its usual depth tests
+    }
+    if (ctx.runtime_info.force_early_z || WritesGuestMemory(info) || info.stores_frag_depth) {
+        CountReadFeedbackShader(0);
+        return;
+    }
+    const bool alpha_test{ctx.runtime_info.alpha_test_func.has_value() &&
+                          *ctx.runtime_info.alpha_test_func != CompareFunction::Always};
+    const bool shader_decides_coverage{info.uses_demote_to_helper_invocation || alpha_test ||
+                                       info.stores_sample_mask ||
+                                       ctx.runtime_info.alpha_to_coverage};
+    if (!shader_decides_coverage) {
+        ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
+        CountReadFeedbackShader(1);
+    } else if (ctx.profile.support_early_and_late_fragment_tests) {
+        ctx.AddExtension("SPV_AMD_shader_early_and_late_fragment_tests");
+        ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyAndLateFragmentTestsAMD);
+        CountReadFeedbackShader(2);
+    } else {
+        CountReadFeedbackShader(3);
+    }
+}
+
 void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
     const std::span interfaces(ctx.interfaces.data(), ctx.interfaces.size());
     spv::ExecutionModel execution_model{};
@@ -323,6 +386,7 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         if (ctx.runtime_info.force_early_z) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
         }
+        KeepEarlyTestsWithReadFeedback(program, ctx, main);
         if (ctx.profile.support_shader_quad_control && program.info.uses_quad_shuffles) {
             ctx.AddExtension("SPV_KHR_quad_control");
             ctx.AddCapability(spv::Capability::QuadControlKHR);
@@ -549,6 +613,51 @@ void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::
     }
 }
 } // Anonymous namespace
+
+void MarkTextureTableArrays(const Profile& profile, Info& info, bool is_compute, u32 limit_slot) {
+    if (!profile.gpu_texture_table || !profile.unified_descriptor_binding ||
+        !profile.support_sampled_image_array_nonuniform_indexing ||
+        !TextureArrayLimitsEnabled(profile, info, is_compute)) {
+        return;
+    }
+    const u32 max_limits{(std::min)(profile.max_texture_array_limits, MAX_TEXTURE_ARRAY_LIMITS)};
+    for (TextureDescriptor& desc : info.texture_descriptors) {
+        // The shader reads one aligned word per element, as the draw does.
+        const bool eligible{desc.type != TextureType::Buffer && !desc.has_secondary &&
+                            !desc.has_index_cbuf && desc.cbuf_index < Info::MAX_CBUFS &&
+                            desc.cbuf_offset % sizeof(u32) == 0 && desc.stride >= sizeof(u32)};
+        // An array in the table takes its size by its handles (table_count): the descriptor
+        // limits that shaped `count` don't apply to the table.
+        const u32 array_size{eligible ? (std::max)(desc.count, desc.table_count) : desc.count};
+        if (array_size <= 1) {
+            continue;
+        }
+        // Slots go to arrays in order, as DefineTextures assigns them (to those of more than
+        // one element when emitted).
+        if (limit_slot >= max_limits) {
+            break;
+        }
+        ++limit_slot;
+        if (!eligible) {
+            continue;
+        }
+        desc.gpu_table = true;
+        desc.count = array_size;
+        const u32 index{desc.cbuf_index};
+        if ((info.constant_buffer_mask & (1U << index)) == 0) {
+            info.constant_buffer_mask |= 1U << index;
+            auto& cbufs{info.constant_buffer_descriptors};
+            cbufs.insert(std::ranges::lower_bound(cbufs, index, {}, &ConstantBufferDescriptor::index),
+                         ConstantBufferDescriptor{.index = index, .count = 1});
+        }
+        info.used_constant_buffer_types |=
+            profile.support_descriptor_aliasing ? IR::Type::U32 : IR::Type::U32x4;
+        const u32 end{desc.cbuf_offset + ((desc.count - 1) * desc.stride) +
+                      static_cast<u32>(sizeof(u32))};
+        u32& size{info.constant_buffer_used_sizes[index]};
+        size = (std::max)(size, (std::min)(end, 0x10'000U));
+    }
+}
 
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings) {
     EmitContext ctx{profile, runtime_info, program, bindings};

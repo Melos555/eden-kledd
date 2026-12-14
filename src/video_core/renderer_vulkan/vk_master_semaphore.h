@@ -12,6 +12,7 @@
 #include <mutex>
 #include <thread>
 #include <queue>
+#include <span>
 
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
@@ -20,6 +21,13 @@
 namespace Vulkan {
 
 class Device;
+
+/// An external timeline semaphore a submission waits for and then signals (e.g. a video frame's).
+struct TimelineDependency {
+    VkSemaphore semaphore{};
+    u64 wait_value{};
+    u64 signal_value{};
+};
 
 class MasterSemaphore {
     using Waitable = std::pair<u64, vk::Fence>;
@@ -58,15 +66,19 @@ public:
 
     /// Waits for a tick to be hit on the GPU
     void Wait(u64 tick);
-
-    /// Submits the device graphics queue, updating the tick as necessary
+    /// Submits the device graphics queue, updating the tick as necessary. With a timeline, a
+    /// nonzero wait_tick makes the submission wait for that tick first (a sparse bind's).
+    /// Each dependency makes the submission wait for wait_value on an external timeline
+    /// semaphore and signal signal_value on it once its commands are done.
     VkResult SubmitQueue(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
-                         VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 host_tick);
+                         VkSemaphore signal_semaphore, VkSemaphore wait_semaphore, u64 host_tick,
+                         u64 wait_tick = 0, std::span<const TimelineDependency> dependencies = {});
 
 private:
     VkResult SubmitQueueTimeline(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
                                  VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
-                                 u64 host_tick);
+                                 u64 host_tick, u64 wait_tick,
+                                 std::span<const TimelineDependency> dependencies);
     VkResult SubmitQueueFence(vk::CommandBuffer& cmdbuf, vk::CommandBuffer& upload_cmdbuf,
                               VkSemaphore signal_semaphore, VkSemaphore wait_semaphore,
                               u64 host_tick);

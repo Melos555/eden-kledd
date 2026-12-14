@@ -23,6 +23,9 @@ using Sirit::Id;
 
 class EmitContext;
 
+/// Surface model: storage image coordinates past a logical size made out of bounds.
+Id SurfaceLogicalImageCoords(EmitContext& ctx, IR::Inst* inst, Id coords);
+
 // Microinstruction emitters
 Id EmitPhi(EmitContext& ctx, IR::Inst* inst);
 void EmitVoid(EmitContext& ctx);
@@ -559,6 +562,7 @@ Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, I
 Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords);
 void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color);
 Id EmitIsTextureScaled(EmitContext& ctx, const IR::Value& index);
+Id EmitIsTextureElementScaled(EmitContext& ctx, const IR::Value& index, const IR::Value& element);
 Id EmitIsImageScaled(EmitContext& ctx, const IR::Value& index);
 Id EmitBindlessImageAtomicIAdd32(EmitContext&);
 Id EmitBindlessImageAtomicSMin32(EmitContext&);

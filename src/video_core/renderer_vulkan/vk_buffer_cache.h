@@ -110,6 +110,13 @@ public:
 
     void TickFrame(Common::SlotVector<Buffer>& slot_buffers) noexcept;
 
+    /// Whether guest pipelines take vertex strides from vkCmdBindVertexBuffers2. Pipelines with
+    /// dynamic vertex input get them from vkCmdSetVertexInputEXT instead, and must not be given
+    /// any by the bind (they have no dynamic stride state).
+    void SetBindVertexStrides(bool bind_strides) noexcept {
+        bind_vertex_strides = bind_strides;
+    }
+
     u64 CurrentTick();
 
     bool IsFree(u64 tick);
@@ -219,9 +226,13 @@ public:
 
     void BindTextureBuffer(Buffer& buffer, u32 offset, u32 size,
                            VideoCore::Surface::PixelFormat format) {
-        guest_descriptor_queue.AddTexelBuffer(buffer.View(offset, size, format),
-                                              buffer.DeviceAddress(), offset, size,
-                                              TexelBufferFormat(format));
+        if (guest_descriptor_queue.UsesDescriptorBuffer()) {
+            const VkDeviceAddress address = buffer.DeviceAddress();
+            const VkFormat vk_format = address == 0 ? VK_FORMAT_UNDEFINED : TexelBufferFormat(format);
+            guest_descriptor_queue.AddTexelBuffer(VK_NULL_HANDLE, address, offset, size, vk_format);
+        } else {
+            guest_descriptor_queue.AddTexelBuffer(buffer.View(offset, size, format));
+        }
     }
 
     bool ShouldLimitDynamicStorageBuffers() const {
@@ -233,6 +244,7 @@ public:
     }
 
 private:
+    bool bind_vertex_strides = true;
     void BindBuffer(const Buffer& buffer, u32 offset, u32 size) {
         const VkBuffer handle = buffer.Handle();
         if (handle == VK_NULL_HANDLE) {

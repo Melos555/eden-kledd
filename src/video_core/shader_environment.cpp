@@ -4,6 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstring>
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -24,6 +25,8 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/memory_manager.h"
 #include "video_core/shader_environment.h"
+#include "shader_recompiler/frontend/maxwell/opcodes.h"
+#include "shader_recompiler/frontend/maxwell/decode.h"
 #include "video_core/texture_cache/format_lookup_table.h"
 #include "video_core/textures/texture.h"
 
@@ -102,7 +105,7 @@ static void DumpImpl(u64 /*pipeline_hash*/, u64 shader_hash, std::span<const u64
     }
     const auto prefix = StageToPrefix(stage);
     const auto name{dump_dir /
-                    fmt::format("{:016x}_{:016x}_{}.ash",
+                    std::format("{:016x}_{:016x}_{}.ash",
                                 Settings::GetCurrentProgramID(), shader_hash, prefix)};
     std::fstream shader_file(name, std::ios::out | std::ios::binary);
     ASSERT(initial_offset % sizeof(u64) == 0);
@@ -180,6 +183,36 @@ size_t GenericEnvironment::CachedSizeBytes() const noexcept {
 
 size_t GenericEnvironment::ReadSizeBytes() const noexcept {
     return read_highest - read_lowest + INST_SIZE;
+}
+
+bool GenericEnvironment::CodeMayWriteMemory() const {
+    using Shader::Maxwell::Opcode;
+    if (code.empty()) {
+        return true;
+    }
+    for (size_t index = 0; index < code.size(); ++index) {
+        const u32 address = cached_lowest + static_cast<u32>(index * INST_SIZE);
+        if (address < start_address + initial_offset || address % 32 == 0) {
+            continue; // The program header, and scheduling words (Flow::Location)
+        }
+        const std::optional<Opcode> opcode{Shader::Maxwell::TryDecode(code[index])};
+        if (!opcode) {
+            continue;
+        }
+        switch (*opcode) {
+        case Opcode::STG:
+        case Opcode::ST:
+        case Opcode::ATOM:
+        case Opcode::RED:
+        case Opcode::SUST:
+        case Opcode::SUATOM:
+        case Opcode::SURED:
+            return true;
+        default:
+            break;
+        }
+    }
+    return false;
 }
 
 bool GenericEnvironment::CanBeSerialized() const noexcept {
@@ -402,6 +435,139 @@ bool GraphicsEnvironment::IsTexturePixelFormatInteger(u32 handle) {
 u32 GraphicsEnvironment::ReadViewportTransformState() {
     const auto& regs{maxwell3d->regs};
     viewport_transform_state = regs.viewport_scale_offset_enabled;
+    return viewport_transform_state;
+}
+
+GraphicsSnapshotEnvironment::GraphicsSnapshotEnvironment(
+    const GraphicsEnvironment& env, bool flush_texture_headers,
+    std::shared_ptr<const std::vector<u8>> shared_texture_headers)
+    : GenericEnvironment{env} {
+    const Tegra::Engines::Maxwell3D& maxwell3d{*env.maxwell3d};
+    const auto& regs{maxwell3d.regs};
+    const auto& stage_buffers{maxwell3d.state.shader_stages[env.stage_index].const_buffers};
+    for (size_t index = 0; index < const_buffers.size(); ++index) {
+        const auto& cbuf{stage_buffers[index]};
+        ConstBuffer& copy{const_buffers[index]};
+        copy.size = cbuf.size;
+        copy.enabled = cbuf.enabled;
+        if (cbuf.enabled && cbuf.size != 0) {
+            // GraphicsEnvironment reads a word at any offset below size (Read<u32>, no flush).
+            copy.data.resize(static_cast<size_t>(cbuf.size) + sizeof(u32));
+            gpu_memory->ReadBlockUnsafe(cbuf.address, copy.data.data(), copy.data.size());
+        }
+    }
+    texture_header_limit = regs.tex_header.limit;
+    texture_header_address = regs.tex_header.Address();
+    via_header_index = regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding;
+    const size_t table_bytes{(static_cast<size_t>(texture_header_limit) + 1) *
+                             sizeof(Tegra::Texture::TICEntry)};
+    if (shared_texture_headers && shared_texture_headers->size() == table_bytes) {
+        texture_headers = std::move(shared_texture_headers);
+    } else {
+        auto table = std::make_shared<std::vector<u8>>(table_bytes);
+        if (flush_texture_headers) {
+            // ReadTextureInfo's reads flush the entries they read; the table is flushed whole.
+            gpu_memory->FlushRegion(regs.tex_header.Address(), table_bytes);
+        }
+        gpu_memory->ReadBlockUnsafe(regs.tex_header.Address(), table->data(), table_bytes);
+        texture_headers = std::move(table);
+    }
+    viewport_scale_offset_enabled = regs.viewport_scale_offset_enabled;
+    if (has_hle_engine_state) {
+        replace_table = maxwell3d.replace_table;
+    }
+    // Translation's own answers start empty, as for the environment at the draw.
+    texture_types.clear();
+    texture_pixel_formats.clear();
+    cbuf_values.clear();
+    cbuf_replacements.clear();
+    cbuf_word_cache.clear();
+    handle_cache.clear();
+    track_cache.clear();
+}
+
+size_t GraphicsSnapshotEnvironment::SnapshotBytes() const noexcept {
+    size_t bytes = texture_headers ? texture_headers->size() : 0;
+    for (const ConstBuffer& cbuf : const_buffers) {
+        bytes += cbuf.data.size();
+    }
+    return bytes;
+}
+
+u32 GraphicsSnapshotEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
+    const ConstBuffer& cbuf{const_buffers[cbuf_index]};
+    ASSERT(cbuf.enabled);
+    u32 value{};
+    if (cbuf_offset < cbuf.size) {
+        std::memcpy(&value, cbuf.data.data() + cbuf_offset, sizeof(value));
+    }
+    cbuf_values.emplace(MakeCbufKey(cbuf_index, cbuf_offset), value);
+    return value;
+}
+
+std::optional<Shader::ReplaceConstant> GraphicsSnapshotEnvironment::GetReplaceConstBuffer(
+    u32 bank, u32 offset) {
+    if (!has_hle_engine_state) {
+        return std::nullopt;
+    }
+    const u64 key = (static_cast<u64>(bank) << 32) | static_cast<u64>(offset);
+    const auto it = replace_table.find(key);
+    if (it == replace_table.end()) {
+        return std::nullopt;
+    }
+    Shader::ReplaceConstant converted{};
+    switch (it->second) {
+    case Tegra::Engines::Maxwell3D::HLEReplacementAttributeType::BaseVertex:
+        converted = Shader::ReplaceConstant::BaseVertex;
+        break;
+    case Tegra::Engines::Maxwell3D::HLEReplacementAttributeType::BaseInstance:
+        converted = Shader::ReplaceConstant::BaseInstance;
+        break;
+    case Tegra::Engines::Maxwell3D::HLEReplacementAttributeType::DrawID:
+        converted = Shader::ReplaceConstant::DrawID;
+        break;
+    default:
+        UNREACHABLE();
+    }
+    cbuf_replacements.emplace(key, converted);
+    return converted;
+}
+
+Tegra::Texture::TICEntry GraphicsSnapshotEnvironment::ReadSnapshotTexture(u32 raw) const {
+    const auto handle{Tegra::Texture::TexturePair(raw, via_header_index)};
+    ASSERT(handle.first <= texture_header_limit);
+    Tegra::Texture::TICEntry entry{};
+    const size_t offset = static_cast<size_t>(handle.first) * sizeof(entry);
+    if (offset + sizeof(entry) <= texture_headers->size()) {
+        std::memcpy(&entry, texture_headers->data() + offset, sizeof(entry));
+    } else {
+        // A handle past the table's limit (asserted above, as ReadTextureInfo does): the guest
+        // memory after the table, as the environment reads it (without the flush, off the GPU
+        // thread).
+        gpu_memory->ReadBlockUnsafe(texture_header_address + offset, &entry, sizeof(entry));
+    }
+    return entry;
+}
+
+Shader::TextureType GraphicsSnapshotEnvironment::ReadTextureType(u32 handle) {
+    const Shader::TextureType result{ConvertTextureType(ReadSnapshotTexture(handle))};
+    texture_types.emplace(handle, result);
+    return result;
+}
+
+Shader::TexturePixelFormat GraphicsSnapshotEnvironment::ReadTexturePixelFormat(u32 handle) {
+    const Shader::TexturePixelFormat result(ConvertTexturePixelFormat(ReadSnapshotTexture(handle)));
+    texture_pixel_formats.emplace(handle, result);
+    return result;
+}
+
+bool GraphicsSnapshotEnvironment::IsTexturePixelFormatInteger(u32 handle) {
+    return VideoCore::Surface::IsPixelFormatInteger(
+        static_cast<VideoCore::Surface::PixelFormat>(ReadTexturePixelFormat(handle)));
+}
+
+u32 GraphicsSnapshotEnvironment::ReadViewportTransformState() {
+    viewport_transform_state = viewport_scale_offset_enabled;
     return viewport_transform_state;
 }
 

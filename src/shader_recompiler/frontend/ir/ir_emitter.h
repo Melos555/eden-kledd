@@ -375,6 +375,9 @@ public:
                                             const Value& value, TextureInstInfo info);
 
     [[nodiscard]] U1 IsTextureScaled(const U32& index);
+    /// The texture of an array element (an array read through the GPU texture table knows it per
+    /// element; elsewhere it is the descriptor's).
+    [[nodiscard]] U1 IsTextureElementScaled(const U32& index, const U32& element);
     [[nodiscard]] U1 IsImageScaled(const U32& index);
 
     [[nodiscard]] U1 VoteAll(const U1& value);

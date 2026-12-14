@@ -6,6 +6,8 @@
 
 #include "common/settings.h"
 #include "core/core.h"
+#include <boost/container/small_vector.hpp>
+
 #include "video_core/dma_pusher.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
@@ -74,6 +76,9 @@ bool DmaPusher::Step() {
     }
 
     if (header.size > 0) {
+        if (VideoCore::LookaheadDiag::Enabled()) {
+            VideoCore::LookaheadDiag::SetScanner(this, &DmaPusher::ScanAhead);
+        }
         if (subchannels[dma_state.subchannel] && dma_state.method_count) {
             const auto engine = subchannel_type[dma_state.subchannel];
             const bool kepler_payload = engine == Engines::EngineTypes::KeplerCompute && dma_state.method == ComputeInline && dma_state.non_incrementing;
@@ -164,6 +169,123 @@ void DmaPusher::ProcessCommands(std::span<const CommandHeader> commands) {
             index++;
         }
     }
+}
+
+VideoCore::LookaheadDiag::ScanResult DmaPusher::ScanAhead(
+    void* pusher_ptr, const VideoCore::LookaheadDiag::ShaderState& state) {
+    const DmaPusher& pusher{*static_cast<const DmaPusher*>(pusher_ptr)};
+    VideoCore::LookaheadDiag::ScanResult result;
+    if (pusher.dma_pushbuffer.empty()) {
+        return result;
+    }
+    const CommandList& list{pusher.dma_pushbuffer.front()};
+    u64 region{state.region};
+    std::array<u32, 6> offsets{state.offsets};
+    std::array<bool, 6> enabled{state.enabled};
+    const auto add = [&](size_t stage) {
+        if (enabled[stage]) {
+            result.addresses.push_back(region + offsets[stage]);
+        }
+    };
+    // NVN binds shaders with a macro (HLE_BindShader): its parameters are the stage, a shader id
+    // and the offset. A macro's first parameter is written to its even method, the others to the
+    // odd one after it.
+    const Engines::Maxwell3D* maxwell3d{};
+    u32 macro_method{};
+    boost::container::small_vector<u32, 8> macro_parameters;
+    const auto end_macro = [&] {
+        if (macro_method != 0 && macro_parameters.size() >= 3 && maxwell3d != nullptr &&
+            maxwell3d->IsBindShaderMacro(macro_method)) {
+            const size_t stage{macro_parameters[0] & 0xF};
+            if (stage < offsets.size()) {
+                offsets[stage] = macro_parameters[2];
+                result.addresses.push_back(region + offsets[stage]);
+            }
+        }
+        macro_method = 0;
+        macro_parameters.clear();
+    };
+    // Maxwell3D methods: program_region (0x582-0x583), pipelines[i] (0x800 + 0x10 i: enable,
+    // offset at +1), macros from MacroRegistersStart (calls on even methods).
+    const auto write = [&](u32 subchannel, u32 method, u32 value) {
+        if (subchannel >= max_subchannels ||
+            pusher.subchannel_type[subchannel] != Engines::EngineTypes::Maxwell3D) {
+            return;
+        }
+        maxwell3d = static_cast<const Engines::Maxwell3D*>(pusher.subchannels[subchannel]);
+        if (method >= MacroRegistersStart) {
+            if (((method - MacroRegistersStart) % 2) == 0) {
+                end_macro();
+                ++result.macro_calls;
+                macro_method = method;
+                macro_parameters.push_back(value);
+            } else if (macro_method != 0 && method == macro_method + 1) {
+                macro_parameters.push_back(value);
+            }
+            return;
+        }
+        end_macro();
+        if (method == 0x582 || method == 0x583) {
+            region = method == 0x582 ? (region & 0xFFFF'FFFFULL) | (u64{value} << 32)
+                                     : (region & ~0xFFFF'FFFFULL) | value;
+            for (size_t stage = 0; stage < offsets.size(); ++stage) {
+                add(stage);
+            }
+        } else if (method >= 0x800 && method < 0x800 + 0x10 * offsets.size()) {
+            const size_t stage{(method - 0x800) / 0x10};
+            const u32 field{(method - 0x800) % 0x10};
+            if (field == 0) {
+                enabled[stage] = (value & 1) != 0;
+                add(stage);
+            } else if (field == 1) {
+                offsets[stage] = value;
+                add(stage);
+            }
+        }
+    };
+    // From the start of the segment being processed (a command boundary), to the list's end.
+    Common::ScratchBuffer<CommandHeader> scratch;
+    u32 method{}, subchannel{}, count{};
+    bool non_incrementing{}, increment_once{};
+    constexpr u64 MAX_WORDS = 4 << 20;
+    for (size_t entry = pusher.dma_pushbuffer_subindex;
+         entry < list.command_lists.size() && result.words < MAX_WORDS; ++entry) {
+        const CommandListHeader& header{list.command_lists[entry]};
+        if (header.size == 0) {
+            continue;
+        }
+        Tegra::Memory::GpuGuestMemory<Tegra::CommandHeader,
+                                      Tegra::Memory::GuestMemoryFlags::UnsafeRead>
+            words(pusher.memory_manager, header.addr, header.size, &scratch);
+        result.words += header.size;
+        for (const CommandHeader& word : words) {
+            if (count != 0) {
+                write(subchannel, method, word.argument);
+                method += non_incrementing ? 0 : 1;
+                non_incrementing |= increment_once;
+                --count;
+                continue;
+            }
+            switch (word.mode) {
+            case SubmissionMode::Increasing:
+            case SubmissionMode::NonIncreasing:
+            case SubmissionMode::IncreaseOnce:
+                method = word.method;
+                subchannel = word.subchannel;
+                count = word.method_count;
+                non_incrementing = word.mode == SubmissionMode::NonIncreasing;
+                increment_once = word.mode == SubmissionMode::IncreaseOnce;
+                break;
+            case SubmissionMode::Inline:
+                write(word.subchannel, word.method, word.arg_count);
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    end_macro();
+    return result;
 }
 
 void DmaPusher::SetState(const CommandHeader& command_header) {

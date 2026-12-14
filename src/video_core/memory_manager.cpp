@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -48,7 +50,6 @@ MemoryManager::MemoryManager(Core::System& system_, MaxwellDeviceMemoryManager& 
 
     big_page_table_dev.ResizeAndClear(big_page_table_size);
     big_entries.resize(big_page_table_size / 32, 0);
-    big_page_continuous.resize(big_page_table_size / continuous_bits, 0);
     entries.resize(page_table_size / 32, 0);
 }
 
@@ -58,33 +59,38 @@ MemoryManager::MemoryManager(Core::System& system_, u64 address_space_bits_, GPU
 
 MemoryManager::~MemoryManager() = default;
 
+// The guest maps memory on its own threads while the GPU thread reads the page tables. A page's
+// entry type is published with release semantics after its address is written, and read with
+// acquire semantics, so a reader that sees a page as mapped also sees where it is mapped.
+static u64 LoadEntryWord(const u64& word) {
+    return std::atomic_ref<u64>(const_cast<u64&>(word)).load(std::memory_order_acquire);
+}
+
 MemoryManager::EntryType MemoryManager::GetEntry(size_t position, bool is_big_page) const {
     if (is_big_page) {
         position = position >> big_page_bits;
-        const u64 entry_mask = big_entries[position / 32];
+        const u64 entry_mask = LoadEntryWord(big_entries[position / 32]);
         const size_t sub_index = position % 32;
         return static_cast<EntryType>((entry_mask >> (2 * sub_index)) & 0x03ULL);
     } else {
         position = position >> page_bits;
-        const u64 entry_mask = entries[position / 32];
+        const u64 entry_mask = LoadEntryWord(entries[position / 32]);
         const size_t sub_index = position % 32;
         return static_cast<EntryType>((entry_mask >> (2 * sub_index)) & 0x03ULL);
     }
 }
 
 void MemoryManager::SetEntry(size_t position, MemoryManager::EntryType entry, bool is_big_page) {
-    if (is_big_page) {
-        position = position >> big_page_bits;
-        const u64 entry_mask = big_entries[position / 32];
-        const size_t sub_index = position % 32;
-        big_entries[position / 32] =
-            (~(3ULL << sub_index * 2) & entry_mask) | (static_cast<u64>(entry) << sub_index * 2);
-    } else {
-        position = position >> page_bits;
-        const u64 entry_mask = entries[position / 32];
-        const size_t sub_index = position % 32;
-        entries[position / 32] =
-            (~(3ULL << sub_index * 2) & entry_mask) | (static_cast<u64>(entry) << sub_index * 2);
+    position = position >> (is_big_page ? big_page_bits : page_bits);
+    u64& word = (is_big_page ? big_entries : entries)[position / 32];
+    const size_t sub_index = position % 32;
+    // One word holds 32 pages, which other mappings can change at the same time.
+    std::atomic_ref<u64> atomic_word(word);
+    u64 entry_mask = atomic_word.load(std::memory_order_relaxed);
+    while (!atomic_word.compare_exchange_weak(
+        entry_mask,
+        (~(3ULL << sub_index * 2) & entry_mask) | (static_cast<u64>(entry) << sub_index * 2),
+        std::memory_order_release, std::memory_order_relaxed)) {
     }
 }
 
@@ -93,17 +99,23 @@ PTEKind MemoryManager::GetPageKind(GPUVAddr gpu_addr) const {
     return kind_map.GetValueAt(gpu_addr);
 }
 
-inline bool MemoryManager::IsBigPageContinuous(size_t big_page_index) const {
-    const u64 entry_mask = big_page_continuous[big_page_index / continuous_bits];
-    const size_t sub_index = big_page_index % continuous_bits;
-    return ((entry_mask >> sub_index) & 0x1ULL) != 0;
+// Page addresses are read on the GPU thread while the guest maps memory on its own threads: each
+// is one atomic word, so a reader gets the old or the new mapping, never a torn value (or, for
+// big pages, an address with another mapping's continuity).
+static_assert(Tegra::MaxwellDeviceTraits::device_virtual_bits - 12 < 31, "a big page's device page number must leave room for its flag");
+
+u32 MemoryManager::LoadSmallPage(size_t page_index) const {
+    return std::atomic_ref<u32>(const_cast<u32&>(page_table[page_index]))
+        .load(std::memory_order_relaxed);
 }
 
-inline void MemoryManager::SetBigPageContinuous(size_t big_page_index, bool value) {
-    const u64 continuous_mask = big_page_continuous[big_page_index / continuous_bits];
-    const size_t sub_index = big_page_index % continuous_bits;
-    big_page_continuous[big_page_index / continuous_bits] =
-        (~(1ULL << sub_index) & continuous_mask) | (value ? 1ULL << sub_index : 0);
+u32 MemoryManager::LoadBigPage(size_t big_page_index) const {
+    return std::atomic_ref<u32>(const_cast<u32&>(big_page_table_dev[big_page_index]))
+        .load(std::memory_order_relaxed);
+}
+
+inline bool MemoryManager::IsBigPageContinuous(size_t big_page_index) const {
+    return (LoadBigPage(big_page_index) & BIG_PAGE_CONTINUOUS) != 0;
 }
 
 GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr dev_addr, size_t size, PTEKind kind, MemoryManager::EntryType entry_type) {
@@ -118,17 +130,17 @@ GPUVAddr MemoryManager::PageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr de
         // unmap does.
         const bool remapped =
             entry_type == EntryType::Mapped && current_entry_type == EntryType::Mapped &&
-            page_table[PageEntryIndex(current_gpu_addr, false)] !=
+            LoadSmallPage(PageEntryIndex(current_gpu_addr, false)) !=
                 static_cast<u32>((dev_addr + offset) >> cpu_page_bits);
-        SetEntry(current_gpu_addr, entry_type, false);
-        if (current_entry_type != entry_type || remapped) {
-            rasterizer->ModifyGPUMemory(unique_identifier, current_gpu_addr, page_size);
-        }
         if (entry_type == EntryType::Mapped) {
             const DAddr current_dev_addr = dev_addr + offset;
             const auto index = PageEntryIndex(current_gpu_addr, false);
             const u32 sub_value = static_cast<u32>(current_dev_addr >> cpu_page_bits);
-            page_table[index] = sub_value;
+            std::atomic_ref<u32>(page_table[index]).store(sub_value, std::memory_order_relaxed);
+        }
+        SetEntry(current_gpu_addr, entry_type, false);
+        if (current_entry_type != entry_type || remapped) {
+            rasterizer->ModifyGPUMemory(unique_identifier, current_gpu_addr, page_size);
         }
         remaining_size -= page_size;
     }
@@ -143,17 +155,12 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
         [[maybe_unused]] const auto current_entry_type = GetEntry(current_gpu_addr, true);
         const bool remapped =
             entry_type == EntryType::Mapped && current_entry_type == EntryType::Mapped &&
-            big_page_table_dev[PageEntryIndex(current_gpu_addr, true)] !=
+            (LoadBigPage(PageEntryIndex(current_gpu_addr, true)) & ~BIG_PAGE_CONTINUOUS) !=
                 static_cast<u32>((dev_addr + offset) >> cpu_page_bits);
-        SetEntry(current_gpu_addr, entry_type, true);
-        if (current_entry_type != entry_type || remapped) {
-            rasterizer->ModifyGPUMemory(unique_identifier, current_gpu_addr, big_page_size);
-        }
         if (entry_type == EntryType::Mapped) {
             const DAddr current_dev_addr = dev_addr + offset;
             const auto index = PageEntryIndex(current_gpu_addr, true);
             const u32 sub_value = static_cast<u32>(current_dev_addr >> cpu_page_bits);
-            big_page_table_dev.Set(index, sub_value);
             const bool is_continuous = ([&] {
                 uintptr_t base_ptr{
                     reinterpret_cast<uintptr_t>(memory.GetPointer<u8>(current_dev_addr))};
@@ -170,7 +177,13 @@ GPUVAddr MemoryManager::BigPageTableOp(GPUVAddr gpu_addr, [[maybe_unused]] DAddr
                 }
                 return true;
             })();
-            SetBigPageContinuous(index, is_continuous);
+            std::atomic_ref<u32>(big_page_table_dev.GetAndFault(index))
+                .store(sub_value | (is_continuous ? BIG_PAGE_CONTINUOUS : 0),
+                       std::memory_order_relaxed);
+        }
+        SetEntry(current_gpu_addr, entry_type, true);
+        if (current_entry_type != entry_type || remapped) {
+            rasterizer->ModifyGPUMemory(unique_identifier, current_gpu_addr, big_page_size);
         }
         remaining_size -= big_page_size;
     }
@@ -186,15 +199,17 @@ void MemoryManager::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) 
 }
 
 GPUVAddr MemoryManager::Map(GPUVAddr gpu_addr, DAddr dev_addr, std::size_t size, PTEKind kind, bool is_big_pages) {
-    if (is_big_pages)
-        return BigPageTableOp(gpu_addr, dev_addr, size, kind, EntryType::Mapped);
-    return PageTableOp(gpu_addr, dev_addr, size, kind, EntryType::Mapped);
+    const auto result = is_big_pages ? BigPageTableOp(gpu_addr, dev_addr, size, kind, EntryType::Mapped)
+                                    : PageTableOp(gpu_addr, dev_addr, size, kind, EntryType::Mapped);
+    mapping_generation.fetch_add(1, std::memory_order_release);
+    return result;
 }
 
 GPUVAddr MemoryManager::MapSparse(GPUVAddr gpu_addr, std::size_t size, bool is_big_pages) {
-    if (is_big_pages)
-        return BigPageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved);
-    return PageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved);
+    const auto result = is_big_pages ? BigPageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved)
+                                    : PageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Reserved);
+    mapping_generation.fetch_add(1, std::memory_order_release);
+    return result;
 }
 
 void MemoryManager::Unmap(GPUVAddr gpu_addr, std::size_t size) {
@@ -210,6 +225,41 @@ void MemoryManager::Unmap(GPUVAddr gpu_addr, std::size_t size) {
 
     BigPageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Free);
     PageTableOp(gpu_addr, 0, size, PTEKind::INVALID, EntryType::Free);
+    mapping_generation.fetch_add(1, std::memory_order_release);
+}
+
+std::optional<GPUVAddr> MemoryManager::FindGpuMapping(DAddr address, size_t size) const {
+    std::scoped_lock lock{reverse_mapping_guard};
+    const u64 generation = mapping_generation.load(std::memory_order_acquire);
+    const auto valid = [&](GPUVAddr candidate) {
+        return candidate < address_space_size && size <= address_space_size - candidate &&
+               GpuToCpuAddress(candidate) == address && MaxContinuousRange(candidate, size) >= size;
+    };
+    if (const auto it = reverse_mappings.find(address); it != reverse_mappings.end()) {
+        const auto& [version, old_size, result] = it->second;
+        if (version == generation && old_size == size && (!result || valid(*result))) return result;
+    }
+    std::optional<GPUVAddr> result;
+    for (const bool big : {true, false}) {
+        const auto& words = big ? big_entries : entries;
+        for (size_t word_index = 0; word_index < words.size() && !result; ++word_index) {
+            const u64 word = LoadEntryWord(words[word_index]);
+            u64 mapped = ((word >> 1) & ~word) & 0x5555555555555555ULL;
+            while (mapped && !result) {
+                const size_t page = word_index * 32 + std::countr_zero(mapped) / 2;
+                mapped &= mapped - 1;
+                const DAddr base = big ? BigPageBase(LoadBigPage(page)) : DAddr(LoadSmallPage(page)) << cpu_page_bits;
+                const u64 length = big ? big_page_size : page_size;
+                if (address >= base && address - base < length) {
+                    const GPUVAddr candidate = (GPUVAddr(page) << (big ? big_page_bits : page_bits)) + address - base;
+                    if (valid(candidate)) result = candidate;
+                }
+            }
+        }
+        if (result) break;
+    }
+    reverse_mappings[address] = {generation, size, result};
+    return result;
 }
 
 std::optional<DAddr> MemoryManager::GpuToCpuAddress(GPUVAddr gpu_addr) const {
@@ -219,22 +269,54 @@ std::optional<DAddr> MemoryManager::GpuToCpuAddress(GPUVAddr gpu_addr) const {
     if (GetEntry(gpu_addr, true) != EntryType::Mapped) [[unlikely]] {
         if (GetEntry(gpu_addr, false) != EntryType::Mapped)
             return std::nullopt;
-        const DAddr dev_addr_base = DAddr(page_table[PageEntryIndex(gpu_addr, false)]) << cpu_page_bits;
+        const DAddr dev_addr_base = DAddr(LoadSmallPage(PageEntryIndex(gpu_addr, false))) << cpu_page_bits;
         return dev_addr_base + (gpu_addr & page_mask);
     }
-    const DAddr dev_addr_base = DAddr(big_page_table_dev[PageEntryIndex(gpu_addr, true)]) << cpu_page_bits;
+    const DAddr dev_addr_base = BigPageBase(LoadBigPage(PageEntryIndex(gpu_addr, true)));
     return dev_addr_base + (gpu_addr & big_page_mask);
 }
 
 std::optional<DAddr> MemoryManager::GpuToCpuAddress(GPUVAddr addr, std::size_t size) const {
+    // Large sparse textures are mostly unmapped: step through the range one packed entry word
+    // (up to 32 small pages) at a time, and only look at single pages in a word that has one
+    // mapped, or under a mapped big page.
+    static_assert(static_cast<u64>(EntryType::Mapped) == 2);
+    constexpr u64 low_bits = 0x5555555555555555ULL;
     size_t page_index{addr >> page_bits};
     const size_t page_last{(addr + size + page_size - 1) >> page_bits};
     while (page_index < page_last) {
-        const auto page_addr{GpuToCpuAddress(page_index << page_bits)};
-        if (page_addr) {
-            return page_addr;
+        const size_t first = page_index % 32;
+        const size_t count = (std::min<size_t>)(32 - first, page_last - page_index);
+        const GPUVAddr begin = page_index << page_bits;
+        const GPUVAddr end = (page_index + count) << page_bits;
+        if (!IsWithinGPUAddressRange(end - 1)) {
+            // Past the address space: the single-page lookups below say "unmapped" for it.
+            for (size_t i = 0; i < count; ++i) {
+                if (const auto page_addr{GpuToCpuAddress((page_index + i) << page_bits)}) {
+                    return page_addr;
+                }
+            }
+            page_index += count;
+            continue;
         }
-        ++page_index;
+        // One bit per entry of this word that is Mapped, then only the entries in the range.
+        const u64 word = LoadEntryWord(entries[page_index / 32]);
+        u64 mapped = ((word >> 1) & ~word & low_bits) >> (2 * first);
+        if (count < 32) {
+            mapped &= (1ULL << (2 * count)) - 1;
+        }
+        bool big_mapped = false;
+        for (GPUVAddr big = begin & ~big_page_mask; !big_mapped && big < end; big += big_page_size) {
+            big_mapped = GetEntry(big, true) == EntryType::Mapped;
+        }
+        if (mapped != 0 || big_mapped) {
+            for (size_t i = 0; i < count; ++i) {
+                if (const auto page_addr{GpuToCpuAddress((page_index + i) << page_bits)}) {
+                    return page_addr;
+                }
+            }
+        }
+        page_index += count;
     }
     return std::nullopt;
 }
@@ -367,7 +449,7 @@ void MemoryManager::ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std:
         dest_buffer = static_cast<u8*>(dest_buffer) + copy_amount;
     };
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
+        const DAddr dev_addr_base = (DAddr(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         if (!unsafe) {
             rasterizer->FlushRegion(dev_addr_base, copy_amount, which);
         }
@@ -376,11 +458,12 @@ void MemoryManager::ReadBlockImpl(GPUVAddr gpu_src_addr, void* dest_buffer, std:
         dest_buffer = static_cast<u8*>(dest_buffer) + copy_amount;
     };
     auto mapped_big = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+        const u32 word = LoadBigPage(page_index);
+        const DAddr dev_addr_base = BigPageBase(word) + offset;
         if (!unsafe) {
             rasterizer->FlushRegion(dev_addr_base, copy_amount, which);
         }
-        if (!IsBigPageContinuous(page_index)) [[unlikely]] {
+        if ((word & BIG_PAGE_CONTINUOUS) == 0) [[unlikely]] {
             memory.ReadBlockUnsafe(dev_addr_base, dest_buffer, copy_amount);
         } else {
             u8* physical = memory.GetPointer<u8>(dev_addr_base);
@@ -408,7 +491,7 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
     };
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
+        const DAddr dev_addr_base = (DAddr(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         if (!unsafe) {
             rasterizer->InvalidateRegion(dev_addr_base, copy_amount, which);
         }
@@ -417,11 +500,12 @@ void MemoryManager::WriteBlockImpl(GPUVAddr gpu_dest_addr, const void* src_buffe
         src_buffer = static_cast<const u8*>(src_buffer) + copy_amount;
     };
     auto mapped_big = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+        const u32 word = LoadBigPage(page_index);
+        const DAddr dev_addr_base = BigPageBase(word) + offset;
         if (!unsafe) {
             rasterizer->InvalidateRegion(dev_addr_base, copy_amount, which);
         }
-        if (!IsBigPageContinuous(page_index)) [[unlikely]] {
+        if ((word & BIG_PAGE_CONTINUOUS) == 0) [[unlikely]] {
             memory.WriteBlockUnsafe(dev_addr_base, src_buffer, copy_amount);
         } else {
             u8* physical = memory.GetPointer<u8>(dev_addr_base);
@@ -456,11 +540,11 @@ void MemoryManager::FlushRegion(GPUVAddr gpu_addr, size_t size,
                           [[maybe_unused]] std::size_t copy_amount) {};
 
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
+        const DAddr dev_addr_base = (DAddr(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         rasterizer->FlushRegion(dev_addr_base, copy_amount, which);
     };
     auto mapped_big = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+        const DAddr dev_addr_base = BigPageBase(LoadBigPage(page_index)) + offset;
         rasterizer->FlushRegion(dev_addr_base, copy_amount, which);
     };
     auto flush_short_pages = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
@@ -479,13 +563,13 @@ bool MemoryManager::IsMemoryDirty(GPUVAddr gpu_addr, size_t size,
 
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(page_table[page_index]) << cpu_page_bits) + offset;
+            (static_cast<DAddr>(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         result |= rasterizer->MustFlushRegion(dev_addr_base, copy_amount, which);
         return result;
     };
     auto mapped_big = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+            BigPageBase(LoadBigPage(page_index)) + offset;
         result |= rasterizer->MustFlushRegion(dev_addr_base, copy_amount, which);
         return result;
     };
@@ -510,7 +594,7 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
     };
     auto short_check = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(page_table[page_index]) << cpu_page_bits) + offset;
+            (static_cast<DAddr>(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         if (old_page_addr && *old_page_addr != dev_addr_base) {
             result = true;
             return true;
@@ -521,7 +605,7 @@ size_t MemoryManager::MaxContinuousRange(GPUVAddr gpu_addr, size_t size) const {
     };
     auto big_check = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+            BigPageBase(LoadBigPage(page_index)) + offset;
         if (old_page_addr && *old_page_addr != dev_addr_base) {
             return true;
         }
@@ -551,11 +635,11 @@ void MemoryManager::InvalidateRegion(GPUVAddr gpu_addr, size_t size,
                           [[maybe_unused]] std::size_t copy_amount) {};
 
     auto mapped_normal = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(page_table[page_index]) << cpu_page_bits) + offset;
+        const DAddr dev_addr_base = (DAddr(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         rasterizer->InvalidateRegion(dev_addr_base, copy_amount, which);
     };
     auto mapped_big = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
-        const DAddr dev_addr_base = (DAddr(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+        const DAddr dev_addr_base = BigPageBase(LoadBigPage(page_index)) + offset;
         rasterizer->InvalidateRegion(dev_addr_base, copy_amount, which);
     };
     auto invalidate_short_pages = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
@@ -600,7 +684,7 @@ bool MemoryManager::IsContinuousRange(GPUVAddr gpu_addr, std::size_t size) const
     };
     auto short_check = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(page_table[page_index]) << cpu_page_bits) + offset;
+            (static_cast<DAddr>(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         if (old_page_addr && *old_page_addr != dev_addr_base) {
             result = false;
             return true;
@@ -610,7 +694,7 @@ bool MemoryManager::IsContinuousRange(GPUVAddr gpu_addr, std::size_t size) const
     };
     auto big_check = [&](std::size_t page_index, std::size_t offset, std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+            BigPageBase(LoadBigPage(page_index)) + offset;
         if (old_page_addr && *old_page_addr != dev_addr_base) {
             result = false;
             return true;
@@ -670,7 +754,7 @@ void MemoryManager::GetSubmappedRangeImpl(GPUVAddr gpu_addr, std::size_t size, b
                                   &last_segment](std::size_t page_index, std::size_t offset,
                                                  std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(big_page_table_dev[page_index]) << cpu_page_bits) + offset;
+            BigPageBase(LoadBigPage(page_index)) + offset;
         if (old_page_addr) {
             if (*old_page_addr != dev_addr_base) {
                 split(0, 0, 0);
@@ -692,7 +776,7 @@ void MemoryManager::GetSubmappedRangeImpl(GPUVAddr gpu_addr, std::size_t size, b
                                     &last_segment](std::size_t page_index, std::size_t offset,
                                                    std::size_t copy_amount) {
         const DAddr dev_addr_base =
-            (static_cast<DAddr>(page_table[page_index]) << cpu_page_bits) + offset;
+            (static_cast<DAddr>(LoadSmallPage(page_index)) << cpu_page_bits) + offset;
         if (old_page_addr) {
             if (*old_page_addr != dev_addr_base) {
                 split(0, 0, 0);

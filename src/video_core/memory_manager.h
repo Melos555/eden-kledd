@@ -10,6 +10,8 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <tuple>
+#include <unordered_map>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -55,6 +57,8 @@ public:
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) const;
 
     [[nodiscard]] std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr, std::size_t size) const;
+    /// Find a current contiguous GPU mapping for an engine's device-memory output.
+    [[nodiscard]] std::optional<GPUVAddr> FindGpuMapping(DAddr address, size_t size) const;
 
     template <typename T>
     [[nodiscard]] T Read(GPUVAddr addr) const;
@@ -155,6 +159,11 @@ public:
     const u8* GetSpan(const GPUVAddr src_addr, const std::size_t size) const;
     u8* GetSpan(const GPUVAddr src_addr, const std::size_t size);
 
+    /// Changes whenever Map, MapSparse or Unmap changes the page table.
+    [[nodiscard]] u64 MappingGeneration() const noexcept {
+        return mapping_generation.load(std::memory_order_acquire);
+    }
+
 private:
     template <typename FuncMapped, typename FuncReserved, typename FuncUnmapped>
     inline void MemoryOperation(GPUVAddr gpu_src_addr, std::size_t size, bool is_big_page, FuncMapped&& func_mapped, FuncReserved&& func_reserved, FuncUnmapped&& func_unmapped) const;
@@ -171,7 +180,17 @@ private:
     }
 
     inline bool IsBigPageContinuous(size_t big_page_index) const;
-    inline void SetBigPageContinuous(size_t big_page_index, bool value);
+
+    /// A small page's device page number (its device address >> cpu_page_bits).
+    [[nodiscard]] u32 LoadSmallPage(size_t page_index) const;
+    /// A big page's word: its device page number, with BIG_PAGE_CONTINUOUS set when its small
+    /// pages are contiguous in host memory. Both are in one word, so a reader always gets an
+    /// address together with its own flag, even while another thread remaps the page.
+    [[nodiscard]] u32 LoadBigPage(size_t big_page_index) const;
+    static constexpr u32 BIG_PAGE_CONTINUOUS = 1U << 31;
+    [[nodiscard]] static DAddr BigPageBase(u32 word) {
+        return static_cast<DAddr>(word & ~BIG_PAGE_CONTINUOUS) << cpu_page_bits;
+    }
 
     template <bool is_gpu_address>
     void GetSubmappedRangeImpl(
@@ -216,13 +235,14 @@ private:
     Common::RangeMap<GPUVAddr, PTEKind> kind_map;
     Common::SparseLargeVector<u32> big_page_table_dev;
 
-    std::vector<u64> big_page_continuous;
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash{};
     boost::container::small_vector<std::pair<DAddr, std::size_t>, 32> page_stash2{};
 
     mutable std::mutex guard;
+    std::atomic<u64> mapping_generation{};
+    mutable std::mutex reverse_mapping_guard;
+    mutable std::unordered_map<DAddr, std::tuple<u64, size_t, std::optional<GPUVAddr>>> reverse_mappings;
 
-    static constexpr size_t continuous_bits = 64;
 
     const size_t unique_identifier;
     VideoCommon::InvalidationAccumulator accumulator;

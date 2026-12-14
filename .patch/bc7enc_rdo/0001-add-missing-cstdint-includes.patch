@@ -1,0 +1,36 @@
+--- a/dds_defs.h
++++ b/dds_defs.h
+@@ -1,6 +1,7 @@
+ // File: dds_defs.h
+ // DX9/10 .DDS file header definitions.
+ #pragma once
++#include <cstdint>
+ 
+ #define PIXEL_FMT_FOURCC(a, b, c, d) ((a) | ((b) << 8U) | ((c) << 16U) | ((d) << 24U))
+ 
+--- a/ert.h
++++ b/ert.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdint>
+ 
+ #include <stdlib.h>
+ #include <stdio.h>
+--- a/rdo_bc_encoder.h
++++ b/rdo_bc_encoder.h
+@@ -1,5 +1,6 @@
+ // rdo_bc_encoder.h
+ #pragma once
++#include <cstdint>
+ 
+ #ifndef SUPPORT_BC7E
+ #define SUPPORT_BC7E 0
+--- a/utils.h
++++ b/utils.h
+@@ -1,5 +1,6 @@
+ // File: utils.h
+ #pragma once
++#include <cstdint>
+ #ifdef _MSC_VER
+ #pragma warning (push)
+ #pragma warning (disable:4127) // conditional expression is constant

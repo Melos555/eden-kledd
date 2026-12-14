@@ -1,7 +1,13 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+
+#include <string>
+#include <vector>
 
 #include "common/common_types.h"
 #include "common/dynamic_library.h"
@@ -18,6 +24,7 @@ namespace Vulkan {
  * @param required_version   Required Vulkan version (for example, VK_API_VERSION_1_1)
  * @param window_type        Window system type's enabled extension
  * @param enable_validation  Whether to enable Vulkan validation layers or not
+ * @param enabled_extensions When not null, receives the instance extensions that were enabled
  *
  * @return A new Vulkan instance
  * @throw vk::Exception on failure
@@ -25,6 +32,6 @@ namespace Vulkan {
 [[nodiscard]] vk::Instance CreateInstance(
     const Common::DynamicLibrary& library, vk::InstanceDispatch& dld, u32 required_version,
     Core::Frontend::WindowSystemType window_type = Core::Frontend::WindowSystemType::Headless,
-    bool enable_validation = false);
+    bool enable_validation = false, std::vector<std::string>* enabled_extensions = nullptr);
 
 } // namespace Vulkan

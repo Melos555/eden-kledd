@@ -30,9 +30,41 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
 
     // A setting can be ignored by giving it a blank name
 
+    // Toggled from View > Show Controller Overlay
+    INSERT(Settings, console_debug_overlay, tr("Controller overlay"),
+           tr("The players, their controllers and their last buttons in the top-left corner."));
+    INSERT(Settings, console_hints, tr("Controller hints"),
+           tr("Names a controller in the bottom-left corner when it joins or leaves."));
+    INSERT(Settings, console_history, QString(), QString());
+    INSERT(Settings, console_history_size, QString(), QString());
+    INSERT(Settings, console_history_seconds, QString(), QString());
+    INSERT(Settings, console_history_gaps, QString(), QString());
+    INSERT(Settings, console_debug_probes, QString(), QString());
+    INSERT(Settings, console_bypass_steam, QString(), QString());
+    INSERT(Settings, console_joycon_auto, tr("Use any controller as Joy-Cons"),
+           tr("When the game only takes Joy-Cons, controllers act as Joy-Cons."));
+    INSERT(Settings, console_pause_disconnect, tr("Pause when a controller disconnects"),
+           tr("Pauses when a player's controller is turned off, or has been gone for 3 seconds. "
+              "+ on another controller goes on without that player."));
+    INSERT(Settings, console_player_lights, tr("Player lights"),
+           tr("Controllers' player lights show their player."));
+    INSERT(Settings, console_button_labels, tr("Button layout by label"),
+           tr("Xbox and PlayStation style controllers' buttons by their labels instead of their "
+              "positions."));
+    INSERT(Settings, modern_seat_profiles, QString(), QString());
+    INSERT(Settings, builtin_pad_identity, QString(), QString());
+    INSERT(Settings, builtin_pad_steam_handle, QString(), QString());
+    INSERT(Settings, builtin_pad_blocked, QString(), QString());
+    INSERT(Settings, builtin_pad_manual, QString(), QString());
+    INSERT(Settings, builtin_pad_steam_manual, QString(), QString());
+
     // Applets
     INSERT(Settings, cabinet_applet_mode, tr("Amiibo editor"), QString());
-    INSERT(Settings, controller_applet_mode, tr("Controller configuration"), QString());
+    // Chosen in Controls > Players ("Assign players")
+    INSERT(Settings, controller_applet_mode, tr("Controller configuration"),
+           tr("How games get their players: Modern Console and Handheld Console assign them "
+              "automatically; Custom Frontend and Real Hardware show a controller applet; "
+              "Disabled uses the players set in each player's tab."));
     INSERT(Settings, data_erase_applet_mode, tr("Data erase"), QString());
     INSERT(Settings, error_applet_mode, tr("Error"), QString());
     INSERT(Settings, net_connect_applet_mode, tr("Net connect"), QString());
@@ -153,8 +185,7 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Determines how sharpened the image will look using FSR's or SGSR's dynamic contrast."));
     INSERT(Settings, anti_aliasing, tr("Anti-Aliasing Method:"),
            tr("The anti-aliasing method to use.\nSMAA offers the best quality.\nFXAA "
-              "can produce a more stable picture in lower resolutions.\nTAA adds FXAA plus temporal "
-              "smoothing to reduce shimmering, Vulkan only."));
+              "can produce a more stable picture in lower resolutions."));
     INSERT(Settings, post_shader_chain, QString(), QString());
     INSERT(Settings, post_shader_preset, QString(), QString());
     INSERT(Settings, post_shader_enabled, tr("Enable post-processing effects"),
@@ -178,6 +209,11 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Specifies how videos should be decoded.\nIt can either use the CPU or the GPU for "
               "decoding, or perform no decoding at all (black screen on videos).\n"
               "In most cases, GPU decoding provides the best performance."));
+    INSERT(Settings, gpu_video_processing, tr("GPU video processing"),
+           tr("Converts and composites video frames (VIC) on the GPU, writing them straight into "
+              "the texture the game samples.\nWith Vulkan, videos are also decoded on the GPU when "
+              "the driver supports Vulkan Video, so frames never pass through the CPU.\n"
+              "Configurations it doesn't handle fall back to the CPU."));
     INSERT(Settings, accelerate_astc, tr("ASTC Decoding Method:"),
            tr("This option controls how ASTC textures should be decoded.\n"
               "CPU: Use the CPU for decoding.\n"
@@ -188,10 +224,7 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Most GPUs lack support for ASTC textures and must decompress to an"
               "intermediate format: RGBA8.\n"
               "BC1/BC3: The intermediate format will be recompressed to BC1 or BC3 format,\n"
-              " saving VRAM but degrading image quality.\n"
-              "BC7 on GPU: same VRAM as BC3, close to the original quality, encoded on the GPU.\n"
-              " Needs ASTC Decoding Method = GPU (otherwise it falls back to the CPU).\n"
-              "BC7 on CPU: same result, but every new area loads for seconds."));
+              " saving VRAM but degrading image quality."));
     INSERT(Settings, frame_pacing_mode, tr("Frame Pacing Mode (Vulkan only)"),
            tr("Controls how the emulator manages frame pacing to reduce stuttering and make the "
               "frame rate smoother and more consistent."));
@@ -202,10 +235,6 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
     INSERT(Settings, skip_cpu_inner_invalidation, tr("Skip CPU Inner Invalidation"),
            tr("Skips certain cache invalidations during memory updates, reducing CPU usage and "
               "improving latency. This may cause soft-crashes."));
-    INSERT(Settings, nce_invalidation_gpu_readback,
-           tr("GPU Readback Before NCE Invalidation"),
-           tr("Flushes GPU buffer data back to guest memory before NCE invalidates the whole "
-              "guest page, preserving it while the CPU store proceeds."));
     INSERT(Settings, vsync_mode, tr("VSync Mode:"),
            tr("FIFO (VSync) does not drop frames or exhibit tearing but is limited by the screen "
               "refresh rate.\nFIFO Relaxed allows tearing as it recovers from a slow down.\n"
@@ -241,21 +270,30 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
            tr("Controls the GPU fence synchronization behavior.\nImmediate is the fastest option, but can introduce some issues.\nBalanced offers better compatibility and may fix issues in some games.\nAccurate further improves compatibility at the cost of some performance.\nDefault follows the GPU Mode setting."));
     INSERT(Settings, use_asynchronous_shaders, tr("Enable asynchronous shader compilation"),
            tr("May reduce shader stutter."));
+    INSERT(Settings, use_pipeline_libraries, tr("Build new shaders from pipeline libraries"),
+           tr("Vulkan only (needs VK_EXT_graphics_pipeline_library with fast linking).\n"
+              "Shaders first seen while playing are linked from reusable parts instead of compiled "
+              "whole, then optimized in the background.\nShortens shader compilation waits, most "
+              "with asynchronous shader compilation off. No effect on shaders already cached."));
     INSERT(Settings, gpu_clock, tr("GPU Clocks"),
            tr("Makes the game believe GPU work finishes faster than it does, so it stops lowering "
               "resolution and render distance to fit the Switch's clocks."));
-    // eden-kledd texture-switches test build: adjustable again
-    INSERT(Settings, gpu_unswizzle_chunk_size, tr("Async Unswizzle Chunk Size"),
+    INSERT(Settings, gpu_unswizzle_enabled, tr("GPU Unswizzle"),
+           tr("Accelerates BCn 3D texture decoding using GPU compute.\n"
+              "Disable if experiencing crashes or graphical glitches."));
+    INSERT(Settings, gpu_unswizzle_texture_size, tr("GPU Unswizzle Max Texture Size"),
+           tr("Sets the maximum size (MiB) for GPU-based texture unswizzling.\n"
+              "While the GPU is faster for medium and large textures, the CPU may be more "
+              "efficient for very small ones.\n"
+              "Adjust this to find the balance between GPU acceleration and CPU overhead."));
+    INSERT(Settings, gpu_unswizzle_stream_size, tr("GPU Unswizzle Stream Size"),
+           tr("Sets the maximum amount of texture data (in MiB) processed per frame.\n"
+              "Higher values can reduce stutter during texture loading but may impact frame "
+              "consistency."));
+    INSERT(Settings, gpu_unswizzle_chunk_size, tr("GPU Unswizzle Chunk Size"),
            tr("Determines the number of depth slices processed in a single dispatch.\n"
               "Increasing this can improve throughput on high-end GPUs but may cause TDR or driver "
-              "timeouts on weaker hardware.\nv2 golden value: Normal (128)."));
-    // eden-kledd texture-switches test build: adjustable again
-    INSERT(Settings, async_unswizzle_mode, tr("Async Unswizzle Mode"),
-           tr("This option controls how chunked texture uploads are unswizzled.\n"
-              "Off: Disables asynchronous texture unswizzling.\n"
-              "CPU: Uses the CPU for asynchronous unswizzling.\n"
-              "GPU: Accelerates BCn 3D texture decoding using GPU compute.\n"
-              "v2 golden value: GPU. Takes effect after restarting the game."));
+              "timeouts on weaker hardware."));
 
     INSERT(Settings, use_vulkan_driver_pipeline_cache, tr("Use Vulkan pipeline cache"),
            tr("Enables GPU vendor-specific pipeline cache.\nThis option can improve shader loading "
@@ -274,54 +312,17 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "unlocked."));
     INSERT(Settings, barrier_feedback_loops, tr("Barrier feedback loops"),
            tr("Improves rendering of transparency effects in specific games."));
+    INSERT(Settings, bcn_cache_enabled, tr("Use BCn texture cache"),
+           tr("Loads converted BCn versions of ASTC textures instead of decoding them, and saves "
+              "the ASTC textures that aren't converted yet. Convert them by right-clicking the "
+              "game in the game list."));
+    INSERT(Settings, bcn_convert_on_start, tr("Convert new ASTC textures to BCn before starting"),
+           tr("Converts the ASTC textures saved in earlier sessions into the BCn cache on the "
+              "loading screen, with the settings last used in the conversion dialog."));
     INSERT(Settings, enable_buffer_history, tr("Enable buffer history"),
            tr("Enables access to previous buffer states.\nThis option may improve rendering "
               "quality and performance consistency in some games."));
     INSERT(Settings, fix_bloom_effects, tr("Fix bloom effects"), tr("Removes bloom in Burnout."));
-    INSERT(Settings, kledd_dma_readback_log, tr("[Kledd] DMA readback log"),
-           tr("Writes a log line for every small GPU->CPU image readback.\nFor debugging only."));
-    INSERT(Settings, kledd_frame_log, tr("[Kledd] Long frame log"),
-           tr("Writes a log line for every frame that takes longer than 50 ms, listing the "
-              "texture and shader work done in it.\nFor debugging only."));
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_shot_probe, QString(), QString());
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_gentle_gc, QString(), QString());
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_delta_refresh, QString(), QString());
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_delta_async, QString(), QString());
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_delta_refresh_speed, QString(), QString());
-    // eden-kledd texture-switches test build: switchable again
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_delta_upload, QString(), QString());
-    // eden-kledd D preset: locked in code, hidden
-    INSERT(Settings, kledd_early_buffer_release, QString(), QString());
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_audio_hold, QString(), QString());
-    INSERT(Settings, kledd_resumable_gc, tr("[Kledd] Resumable texture cleanup (John)"),
-           tr("The cleanup continues where it stopped on the next frame instead of starting from "
-              "the oldest texture again.\nFrees more memory, but in Melos's tests it made the "
-              "mouse lose movement during door hitches. Default: off."));
-    INSERT(Settings, kledd_sparse_fixes, tr("[Kledd] Sparse texture fixes (Nomad)"),
-           tr("Nomad's fix for Metroid Prime 4's big lighting volumes: refresh only the changed "
-              "pages, sparse residency, and keep them alive while in use (no door freezes).\n"
-              "Off: the old full-upload path. Takes effect after restarting the game."));
-    INSERT(Settings, kledd_partial_astc, tr("[Kledd] Partial ASTC refresh (Nomad)"),
-           tr("When a game streams data into an ASTC texture it already uses, re-decode only the "
-              "rewritten rows.\nNot used with ASTC Recompression BC7 (the BC7 path needs whole "
-              "levels)."));
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_cheat_write_fix, QString(), QString());
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_descriptor_stride_fix, QString(), QString());
-    // eden-kledd v2 golden: locked in code, hidden
-    INSERT(Settings, kledd_descriptor_max, QString(), QString());
-    // eden-kledd D preset: locked in code, hidden
-    INSERT(Settings, kledd_gc_seconds, QString(), QString());
-    // eden-kledd: replaced by "BC7 (GPU)" / "BC7 (CPU, slow)" in ASTC Recompression; kept hidden
-    INSERT(Settings, kledd_gpu_bc7, QString(), QString());
 
     // Renderer (Extensions)
     INSERT(Settings, dyna_state, tr("Extended Dynamic State"),
@@ -393,10 +394,6 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
 
     // Linux
     INSERT(UISettings, enable_gamemode, tr("Enable Gamemode"), QString());
-#ifdef __unix__
-    INSERT(UISettings, gui_force_x11, tr("Force X11 as Graphics Backend"), QString());
-    INSERT(UISettings, gui_hide_backend_warning, QString(), QString());
-#endif
 
     // Ui Debugging
 
@@ -421,9 +418,11 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
     // Intentionally skipping VSyncMode to let the UI fill that one out
     translations->insert({Settings::EnumMetadata<Settings::AppletMode>::Index(),
                           {
-                              PAIR(AppletMode, HLE, tr("Custom frontend")),
-                              PAIR(AppletMode, LLE, tr("Real applet")),
+                              PAIR(AppletMode, HLE, tr("Custom Frontend")),
+                              PAIR(AppletMode, LLE, tr("Real Hardware")),
                               PAIR(AppletMode, Disabled, tr("Disabled")),
+                              PAIR(AppletMode, ConsoleMode, tr("Modern Console")),
+                              PAIR(AppletMode, HandheldConsoleMode, tr("Handheld Console")),
                           }});
 
     translations->insert({Settings::EnumMetadata<Settings::SpirvOptimizeMode>::Index(),
@@ -444,8 +443,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
              PAIR(AstcRecompression, Uncompressed, tr("Uncompressed (Best quality)")),
              PAIR(AstcRecompression, Bc1, tr("BC1 (Low quality)")),
              PAIR(AstcRecompression, Bc3, tr("BC3 (Medium quality)")),
-             PAIR(AstcRecompression, Bc7, tr("[Kledd] BC7 on GPU (High quality, recommended)")),
-             PAIR(AstcRecompression, Bc7Cpu, tr("[Kledd] BC7 on CPU (High quality, very slow loads)")),
          }});
     translations->insert({Settings::EnumMetadata<Settings::FramePacingMode>::Index(),
                           {
@@ -458,6 +455,7 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
     translations->insert({Settings::EnumMetadata<Settings::VramUsageMode>::Index(),
                           {
                               PAIR(VramUsageMode, Conservative, tr("Conservative")),
+                              PAIR(VramUsageMode, Conservative6Gb, tr("Conservative (6 GB)")),
                               PAIR(VramUsageMode, Aggressive, tr("Aggressive")),
                           }});
     translations->insert(
@@ -552,7 +550,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(AntiAliasing, None, tr("None")),
                               PAIR(AntiAliasing, Fxaa, tr("FXAA")),
                               PAIR(AntiAliasing, Smaa, tr("SMAA")),
-                              PAIR(AntiAliasing, Taa, tr("TAA")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::AspectRatio>::Index(),
                           {
@@ -713,7 +710,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(GpuUnswizzle, Normal, tr("Normal (16 MB)")),
                               PAIR(GpuUnswizzle, Medium, tr("Medium (32 MB)")),
                               PAIR(GpuUnswizzle, High, tr("High (64 MB)")),
-                              PAIR(GpuUnswizzle, Off, tr("Off")),
                           }});
     translations->insert({Settings::EnumMetadata<Settings::GpuUnswizzleChunk>::Index(),
                           {
@@ -722,13 +718,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(GpuUnswizzleChunk, Normal, tr("Normal (128)")),
                               PAIR(GpuUnswizzleChunk, Medium, tr("Medium (256)")),
                               PAIR(GpuUnswizzleChunk, High, tr("High (512)")),
-                              PAIR(GpuUnswizzleChunk, Off, tr("Off")),
-                          }});
-    translations->insert({Settings::EnumMetadata<Settings::AsyncUnswizzleMode>::Index(),
-                          {
-                              PAIR(AsyncUnswizzleMode, Off, tr("Off")),
-                              PAIR(AsyncUnswizzleMode, Cpu, tr("CPU")),
-                              PAIR(AsyncUnswizzleMode, Gpu, tr("GPU")),
                           }});
 
     translations->insert({Settings::EnumMetadata<Settings::ExtendedDynamicState>::Index(),

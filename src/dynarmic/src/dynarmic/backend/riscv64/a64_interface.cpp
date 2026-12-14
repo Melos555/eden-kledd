@@ -192,6 +192,10 @@ void Jit::ClearCache() {
     impl->ClearCache();
 }
 
+void Jit::CompileBlock(std::uint64_t /*location*/) {
+    // This backend doesn't run A64 code (Run and Step assert).
+}
+
 void Jit::InvalidateCacheRange(u64 start_address, size_t length) {
     impl->InvalidateCacheRange(start_address, length);
 }

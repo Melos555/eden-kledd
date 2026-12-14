@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include <deque>
 #include <span>
 
@@ -78,9 +80,13 @@ public:
                    Tegra::Engines::Fermi2D::Filter filter,
                    Tegra::Engines::Fermi2D::Operation operation);
 
-    void BlitColor(const Framebuffer* dst_framebuffer, VkImageView src_image_view,
-                   VkImage src_image, VkSampler src_sampler, const Region2D& dst_region,
-                   const Region2D& src_region, const Extent3D& src_size);
+    /// Draws src_view of src_image_view's image into dst_framebuffer with the given sampler, in
+    /// the scheduler's render pass. in_render_pass runs once that pass has begun, before the draw
+    /// is recorded (what a guest draw enables inside its pass: queries, conditional rendering).
+    void BlitColor(const Framebuffer* dst_framebuffer, const ImageView& src_image_view,
+                   VkImageView src_view, VkSampler src_sampler, const Region2D& dst_region,
+                   const Region2D& src_region, const Extent3D& src_size,
+                   const std::function<void()>& in_render_pass);
 
     void BlitColorMSAA(const Framebuffer* dst_framebuffer, const ImageView& src_image_view,
                        const Region2D& dst_region, const Region2D& src_region);

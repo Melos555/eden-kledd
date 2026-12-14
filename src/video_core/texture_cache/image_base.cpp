@@ -5,6 +5,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -66,6 +68,18 @@ ImageBase::ImageBase(const ImageInfo& info_, GPUVAddr gpu_addr_, VAddr cpu_addr_
       converted_size_bytes{CalculateConvertedSizeBytes(info)}, scale_rating{}, scale_tick{},
       has_scaled{}, gpu_addr{gpu_addr_}, cpu_addr{cpu_addr_},
       cpu_addr_end{cpu_addr + guest_size_bytes}, mip_level_offsets{CalculateMipLevelOffsets(info)} {
+    texels_layer_bytes = guest_size_bytes;
+    texels_stride_bytes = (std::max)(guest_size_bytes, 1U);
+    texels_extent_bytes = guest_size_bytes;
+    if (info.type != ImageType::Buffer && info.type != ImageType::Linear &&
+        info.resources.layers > 1) {
+        const u32 layer_size = CalculateLayerSize(info);
+        if (layer_size != 0 && layer_size <= info.layer_stride) {
+            texels_layer_bytes = layer_size;
+            texels_stride_bytes = info.layer_stride;
+            texels_extent_bytes = info.layer_stride * (info.resources.layers - 1) + layer_size;
+        }
+    }
     if (info.type == ImageType::e3D) {
         slice_offsets = CalculateSliceOffsets(info);
         slice_subresources = CalculateSliceSubresources(info);
@@ -73,6 +87,40 @@ ImageBase::ImageBase(const ImageInfo& info_, GPUVAddr gpu_addr_, VAddr cpu_addr_
 }
 
 ImageBase::ImageBase(const NullImageParams&) {}
+
+u32 ImageBase::LevelsOverlapping(u64 begin, u64 end) const noexcept {
+    const s32 num_levels = info.resources.levels;
+    const u32 all = num_levels >= 32 ? ~0U : (1U << num_levels) - 1;
+    if (num_levels <= 1) {
+        return all;
+    }
+    if (info.type == ImageType::Linear || info.type == ImageType::Buffer ||
+        num_levels > static_cast<s32>(MAX_MIP_LEVELS) || mip_level_offsets[1] == 0) {
+        return all; // no per-level layout known
+    }
+    end = (std::min<u64>)(end, texels_extent_bytes);
+    if (begin >= end) {
+        return 0;
+    }
+    if (end - begin >= texels_stride_bytes) {
+        return all; // a whole layer
+    }
+    u32 levels = 0;
+    for (u64 layer = begin / texels_stride_bytes; layer * texels_stride_bytes < end; ++layer) {
+        const u64 base = layer * texels_stride_bytes;
+        const u64 first = (std::max)(begin, base) - base;
+        const u64 last = (std::min<u64>)(end - base, texels_layer_bytes);
+        for (s32 level = 0; level < num_levels && first < last; ++level) {
+            const u64 level_begin = mip_level_offsets[level];
+            const u64 level_end =
+                level + 1 < num_levels ? mip_level_offsets[level + 1] : texels_layer_bytes;
+            if (first < level_end && last > level_begin) {
+                levels |= 1U << level;
+            }
+        }
+    }
+    return levels;
+}
 
 ImageMapView::ImageMapView(GPUVAddr gpu_addr_, VAddr cpu_addr_, size_t size_, ImageId image_id_)
     : gpu_addr{gpu_addr_}, cpu_addr{cpu_addr_}, size{size_}, image_id{image_id_} {}
@@ -154,11 +202,67 @@ void ImageBase::CheckAliasState() {
     flags &= ~ImageFlagBits::Alias;
 }
 
-bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_id) {
+bool IsSameSurfaceFormat(PixelFormat lhs, PixelFormat rhs) {
+    // The same data: one format, or its sRGB and linear views. Other formats of the same size
+    // (an RGBA8 overlay and a B10G11R11 HDR buffer at the same address) are memory reused for
+    // another surface: drawing one must not copy it over the other (on hardware a draw only
+    // changes the bytes it writes), so they keep images of their own.
+    const auto linear = [](PixelFormat format) {
+        switch (format) {
+        case PixelFormat::A8B8G8R8_SRGB:
+            return PixelFormat::A8B8G8R8_UNORM;
+        case PixelFormat::B8G8R8A8_SRGB:
+            return PixelFormat::B8G8R8A8_UNORM;
+        default:
+            return format;
+        }
+    };
+    return linear(lhs) == linear(rhs);
+}
+
+bool IsSurfaceModelRequested() {
+    // On unless EDEN_SURFACE_MODEL=0 (for debugging).
+    static const bool requested = [] {
+        const char* const value = std::getenv("EDEN_SURFACE_MODEL");
+        return value == nullptr || value[0] != '0';
+    }();
+    return requested;
+}
+
+namespace {
+std::atomic_bool surface_model_active{false};
+}
+
+void SetSurfaceModelActive(bool active) {
+    surface_model_active.store(active, std::memory_order_relaxed);
+}
+
+bool IsSurfaceModelActive() {
+    return surface_model_active.load(std::memory_order_relaxed);
+}
+
+bool IsSurfaceShape(const ImageInfo& info) {
+    // A single level and layer of 2D, or of 3D (surfaces change size in x and y; a volume keeps
+    // its depth).
+    return (info.type == ImageType::e2D || info.type == ImageType::e3D) &&
+           info.resources.levels == 1 && info.resources.layers == 1;
+}
+
+bool IsSameSurface(const ImageBase& lhs, const ImageBase& rhs) {
+    return IsSurfaceModelActive() && lhs.gpu_addr == rhs.gpu_addr &&
+           IsSameSurfaceFormat(lhs.info.format, rhs.info.format) &&
+           lhs.info.num_samples == rhs.info.num_samples && IsSurfaceShape(lhs.info) &&
+           lhs.info.type == rhs.info.type &&
+           (lhs.info.type != ImageType::e3D || lhs.info.size.depth == rhs.info.size.depth) &&
+           IsSurfaceShape(rhs.info);
+}
+
+bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_id,
+                   bool same_surface) {
     static constexpr auto OPTIONS = RelaxedOptions::Size | RelaxedOptions::Format;
     ASSERT(lhs.info.type == rhs.info.type);
     std::optional<SubresourceBase> base;
-    if (lhs.info.type == ImageType::Linear) {
+    if (same_surface || lhs.info.type == ImageType::Linear) {
         base = SubresourceBase{.level = 0, .layer = 0};
     } else {
         // We are passing relaxed formats as an option, having broken views/bgr or not won't matter

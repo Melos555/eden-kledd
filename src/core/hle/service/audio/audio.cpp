@@ -208,8 +208,8 @@ void LoopProcess(Core::System& system) {
 }
 
 void LoopProcessOpus(Core::System& system) {
-    // eden-kledd: hwopus gets its own server thread. Decoding a burst of Opus packets on the
-    // shared audio thread delayed IAudioRenderer::RequestUpdate, and the DSP ran on without it.
+    // Opus decoding gets its own service thread: a burst of decodes on the shared audio thread
+    // delays the game's audio renderer updates queued behind it.
     auto server_manager = std::make_unique<ServerManager>(system);
     server_manager->RegisterNamedService("hwopus", std::make_shared<IHardwareOpusDecoderManager>(system), 25);
     ServerManager::RunServer(std::move(server_manager));

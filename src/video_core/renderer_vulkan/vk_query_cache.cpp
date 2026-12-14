@@ -4,12 +4,14 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <cstddef>
 #include <limits>
 #include <map>
 #include <memory>
 #include <span>
 #include <type_traits>
+#include <unordered_map>
 #include "common/container/unordered_map.h"
 #include <utility>
 #include <vector>
@@ -18,6 +20,7 @@
 #include "common/common_types.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/frame_diag.h"
 #include "video_core/query_cache/query_cache.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
@@ -167,6 +170,12 @@ public:
 
     void StartCounter() override {
         if (has_started) {
+            return;
+        }
+        // A query must end in the render pass instance it began in (or outside one if it began
+        // outside), and EndRenderPass ends it inside. Samples are only counted by draws, which
+        // run in a render pass and enable the counter again once theirs has begun.
+        if (!scheduler.IsRenderPassActive()) {
             return;
         }
 
@@ -901,6 +910,7 @@ public:
             std::memcpy(&result, staging_ref.mapped_span.data() + offset_base, sizeof(u32));
             query->value = static_cast<u64>(result);
             query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;
+            VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::TfbBytes, result);
             offset_base += TFBQueryBank::QUERY_SIZE;
         }
 
@@ -921,6 +931,9 @@ private:
         has_flushed_end_pending = true;
         // Refresh buffers state before beginning transform feedback so counters are up-to-date
         UpdateBuffers();
+        if (!has_started) {
+            VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::TfbPasses);
+        }
         if (!has_started || buffers_count == 0) {
             // No counter buffers available: begin without counters
             scheduler.Record([](vk::CommandBuffer cmdbuf) {
@@ -1381,6 +1394,10 @@ void QueryCacheRuntime::EndHostConditionalRendering() {
     impl->hcr_offset = 0;
 }
 
+bool QueryCacheRuntime::IsHostConditionalRenderingSet() const {
+    return impl->hcr_is_set;
+}
+
 void QueryCacheRuntime::PauseHostConditionalRendering() {
     if (!impl->hcr_is_set) {
         return;
@@ -1598,43 +1615,61 @@ void QueryCacheRuntime::Barriers(bool is_prebarrier) {
 }
 
 template <typename SyncValuesType>
-void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer base_src_buffer) {
-    if (values.size() == 0) {
+void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> all_values, VkBuffer base_src_buffer) {
+    if (all_values.size() == 0) {
         return;
     }
+    // Results reported to the same address in one batch would be regions of one copy that write
+    // the same bytes, which Vulkan leaves unordered. The guest's writes happen in order, so the
+    // last one wins: an earlier result whose bytes a later one (same address, at least as large)
+    // all overwrites is dropped. Other overlaps are copied in order (below).
+    std::vector<SyncValuesType> kept;
+    kept.reserve(all_values.size());
+    {
+        std::unordered_map<DAddr, u64> later_size;
+        for (size_t i = all_values.size(); i-- > 0;) {
+            const auto& value = all_values[i];
+            const auto it = later_size.find(value.address);
+            if (it != later_size.end() && it->second >= value.size) {
+                continue;
+            }
+            kept.push_back(value);
+            if (it == later_size.end() || it->second < value.size) {
+                later_size[value.address] = value.size;
+            }
+        }
+        std::reverse(kept.begin(), kept.end());
+    }
+    const std::span<SyncValuesType> values{kept};
+    // The results are copied into runs of whole pages, one buffer each. Runs are disjoint (pages
+    // that touch or overlap are merged, transitively), so results that write the same bytes are
+    // always in the same run, where the copies keep the guest's order (below).
     impl->redirect_cache.clear();
     impl->little_cache.clear();
     size_t total_size = 0;
-    for (auto& sync_val : values) {
+    std::vector<std::pair<DAddr, DAddr>> spans;
+    spans.reserve(values.size());
+    for (const auto& sync_val : values) {
         total_size += sync_val.size;
-        bool found = false;
-        DAddr base = Common::AlignDown(sync_val.address, Core::DEVICE_PAGESIZE);
-        DAddr base_end = base + Core::DEVICE_PAGESIZE;
-        for (size_t i = 0; i < impl->little_cache.size(); i++) {
-            const auto set_found = [&] {
-                impl->redirect_cache.push_back(i);
-                found = true;
-            };
-            auto& loc = impl->little_cache[i];
-            if (base < loc.second && loc.first < base_end) {
-                set_found();
-                break;
-            }
-            if (loc.first == base_end) {
-                loc.first = base;
-                set_found();
-                break;
-            }
-            if (loc.second == base) {
-                loc.second = base_end;
-                set_found();
-                break;
+        spans.emplace_back(Common::AlignDown(sync_val.address, Core::DEVICE_PAGESIZE),
+                           Common::AlignUp(sync_val.address + sync_val.size, Core::DEVICE_PAGESIZE));
+    }
+    {
+        auto sorted = spans;
+        std::ranges::sort(sorted);
+        for (const auto& [begin, end] : sorted) {
+            if (!impl->little_cache.empty() && begin <= impl->little_cache.back().second) {
+                impl->little_cache.back().second = (std::max)(impl->little_cache.back().second, end);
+            } else {
+                impl->little_cache.emplace_back(begin, end);
             }
         }
-        if (!found) {
-            impl->redirect_cache.push_back(impl->little_cache.size());
-            impl->little_cache.emplace_back(base, base_end);
-        }
+    }
+    for (const auto& span : spans) {
+        // The run that starts at or before this span (runs are sorted and disjoint).
+        const auto run = std::ranges::upper_bound(impl->little_cache, span.first, {},
+                                                  &std::pair<DAddr, DAddr>::first);
+        impl->redirect_cache.push_back(static_cast<size_t>(run - impl->little_cache.begin()) - 1);
     }
 
     // Vulkan part.
@@ -1688,7 +1723,32 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     impl->scheduler.Record([src_buffer, dst_buffers = std::move(impl->buffers_to_upload_to), vk_copies = std::move(impl->copies_setup)](vk::CommandBuffer cmdbuf) {
         size_t size = dst_buffers.size();
         for (size_t i = 0; i < size; i++) {
-            cmdbuf.CopyBuffer(src_buffer, dst_buffers[i].first, vk_copies[i]);
+            // Results of different sizes can still overlap partly: then the regions are copied
+            // one at a time, in order, with the writes ordered between them.
+            auto sorted = vk_copies[i];
+            std::ranges::sort(sorted, {}, &VkBufferCopy::dstOffset);
+            bool overlap = false;
+            for (size_t j = 1; j < sorted.size() && !overlap; ++j) {
+                overlap = sorted[j].dstOffset < sorted[j - 1].dstOffset + sorted[j - 1].size;
+            }
+            if (!overlap) {
+                cmdbuf.CopyBuffer(src_buffer, dst_buffers[i].first, vk_copies[i]);
+                continue;
+            }
+            static constexpr VkMemoryBarrier WRITE_AFTER_WRITE{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .pNext = nullptr,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            };
+            for (size_t j = 0; j < vk_copies[i].size(); ++j) {
+                if (j > 0) {
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, WRITE_AFTER_WRITE);
+                }
+                cmdbuf.CopyBuffer(src_buffer, dst_buffers[i].first,
+                                  std::span<const VkBufferCopy>(&vk_copies[i][j], 1));
+            }
         }
     });
 }

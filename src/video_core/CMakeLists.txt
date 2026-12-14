@@ -86,14 +86,26 @@ add_library(video_core STATIC
     host1x/nvdec_common.h
     host1x/syncpoint_manager.cpp
     host1x/syncpoint_manager.h
+    host1x/vic_gpu.cpp
+    renderer_vulkan/vk_vic_import.cpp
+    renderer_vulkan/vk_vic_import.h
+    host1x/vic_diag.cpp
+    host1x/vic_diag.h
+    host1x/vic_gpu.h
+    host1x/vulkan_video_device.h
+    host1x/vic_software.cpp
     host1x/vic.cpp
     host1x/vic.h
     macro.cpp
     macro.h
     fence_manager.h
+    frame_diag.cpp
+    frame_diag.h
     gpu.cpp
     gpu.h
     gpu_thread.cpp
+    lookahead_diag.cpp
+    lookahead_diag.h
     gpu_thread.h
     guest_memory.h
     invalidation_accumulator.h
@@ -131,8 +143,6 @@ add_library(video_core STATIC
     renderer_vulkan/present/present_push_constants.h
     renderer_vulkan/present/smaa.cpp
     renderer_vulkan/present/smaa.h
-    renderer_vulkan/present/taa.cpp
-    renderer_vulkan/present/taa.h
     renderer_vulkan/present/sgsr.cpp
     renderer_vulkan/present/sgsr.h
     renderer_vulkan/present/util.cpp
@@ -167,13 +177,19 @@ add_library(video_core STATIC
     renderer_vulkan/vk_descriptor_pool.h
     renderer_vulkan/vk_fence_manager.cpp
     renderer_vulkan/vk_fence_manager.h
+    renderer_vulkan/vk_gpu_texture_table.cpp
+    renderer_vulkan/vk_gpu_texture_table.h
     renderer_vulkan/vk_graphics_pipeline.cpp
     renderer_vulkan/vk_graphics_pipeline.h
     renderer_vulkan/vk_multi_range_buffer.cpp
     renderer_vulkan/vk_multi_range_buffer.h
     renderer_vulkan/vk_master_semaphore.cpp
     renderer_vulkan/vk_master_semaphore.h
+    renderer_vulkan/shader_capture.cpp
+    renderer_vulkan/shader_capture.h
     renderer_vulkan/vk_pipeline_cache.cpp
+    renderer_vulkan/vk_pipeline_library.cpp
+    renderer_vulkan/vk_pipeline_library.h
     renderer_vulkan/vk_pipeline_cache.h
     renderer_vulkan/vk_present_manager.cpp
     renderer_vulkan/vk_present_manager.h
@@ -182,6 +198,7 @@ add_library(video_core STATIC
     renderer_vulkan/vk_rasterizer.cpp
     renderer_vulkan/vk_rasterizer.h
     renderer_vulkan/vk_render_pass_cache.cpp
+    renderer_vulkan/vk_feedback_targets.h
     renderer_vulkan/vk_render_pass_cache.h
     renderer_vulkan/vk_resource_pool.cpp
     renderer_vulkan/vk_resource_pool.h
@@ -196,6 +213,8 @@ add_library(video_core STATIC
     renderer_vulkan/vk_swapchain.cpp
     renderer_vulkan/vk_swapchain.h
     renderer_vulkan/vk_texture_cache.cpp
+    renderer_vulkan/vk_read_feedback.cpp
+    renderer_vulkan/vk_read_feedback.h
     renderer_vulkan/vk_texture_cache.h
     renderer_vulkan/vk_texture_cache_base.cpp
     renderer_vulkan/vk_turbo_mode.cpp
@@ -254,6 +273,16 @@ add_library(video_core STATIC
     texture_cache/texture_cache.h
     texture_cache/texture_cache_base.h
     texture_cache/types.h
+    texture_cache/bcn_cache.cpp
+    texture_cache/bcn_cache.h
+    texture_cache/bcn_convert.cpp
+    texture_cache/bcn_convert.h
+    texture_cache/bcn_pack.cpp
+    texture_cache/bcn_pack.h
+    texture_cache/bcn_source.cpp
+    texture_cache/bcn_source.h
+    texture_cache/level_set.cpp
+    texture_cache/level_set.h
     texture_cache/util.cpp
     texture_cache/util.h
     textures/astc.h
@@ -409,6 +438,12 @@ endif()
 
 target_link_libraries(video_core PUBLIC common core)
 target_link_libraries(video_core PUBLIC shader_recompiler stb bc_decoder gpu_logging)
+target_link_libraries(video_core PRIVATE RenderDoc::API)
+target_link_libraries(video_core PRIVATE bc7enc_rdo jacinth::jacinth)
+# xxHash is used header only (XXH_INLINE_ALL in every includer): take its headers, not its
+# library, so a system xxHash found by find_package adds no runtime dependency.
+target_include_directories(video_core PRIVATE
+    $<TARGET_PROPERTY:xxHash::xxhash,INTERFACE_INCLUDE_DIRECTORIES>)
 if (ENABLE_OPENGL)
     target_link_libraries(video_core PUBLIC glad)
 endif()
@@ -474,16 +509,6 @@ endif()
 
 if (ARCHITECTURE_x86_64)
     target_link_libraries(video_core PUBLIC xbyak::xbyak)
-
-    target_sources(video_core PRIVATE
-            textures/decoders_avx2.cpp
-            textures/decoders_avx2.h
-    )
-    if (MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-        set_source_files_properties(textures/decoders_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    else()
-        set_source_files_properties(textures/decoders_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
-    endif()
 endif()
 
 if (ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64)

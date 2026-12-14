@@ -14,6 +14,7 @@
 #include "core/core_timing.h"
 #include "video_core/dirty_flags.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/lookahead_diag.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/gpu.h"
 #include "video_core/memory_manager.h"
@@ -194,6 +195,12 @@ bool Maxwell3D::IsMethodExecutable(u32 method) {
     case MAXWELL3D_REG_INDEX(fragment_barrier):
     case MAXWELL3D_REG_INDEX(invalidate_texture_data_cache):
     case MAXWELL3D_REG_INDEX(tiled_cache_barrier):
+    case MAXWELL3D_REG_INDEX(invalidate_sampler_cache):
+    case MAXWELL3D_REG_INDEX(invalidate_texture_header_cache):
+    case MAXWELL3D_REG_INDEX(invalidate_sampler_cache_lines):
+    case MAXWELL3D_REG_INDEX(invalidate_texture_header_cache_lines):
+    case MAXWELL3D_REG_INDEX(invalidate_sampler_cache_no_wfi):
+    case MAXWELL3D_REG_INDEX(invalidate_texture_header_cache_no_wfi):
         return true;
     default:
         return false;
@@ -299,6 +306,11 @@ void Maxwell3D::ConsumeSinkImpl(Core::System& system) {
 }
 
 void Maxwell3D::ProcessDirtyRegisters(u32 method, u32 argument) {
+    if (VideoCore::LookaheadDiag::Enabled() &&
+        (method == 0x582 || method == 0x583 ||
+         (method >= 0x800 && method < 0x860 && (method & 0xF) <= 1))) {
+        VideoCore::LookaheadDiag::NoteShaderRegisterWrite();
+    }
     regs.reg_array[method] = argument;
     for (auto const& table : dirty.tables)
         dirty.flags[table[method]] = true;
@@ -361,10 +373,26 @@ void Maxwell3D::ProcessMethodCall(u32 method, u32 argument, u32 nonshadow_argume
         return;
     case MAXWELL3D_REG_INDEX(fragment_barrier):
         return rasterizer->FragmentBarrier();
+    case MAXWELL3D_REG_INDEX(invalidate_sampler_cache):
+    case MAXWELL3D_REG_INDEX(invalidate_sampler_cache_lines):
+    case MAXWELL3D_REG_INDEX(invalidate_sampler_cache_no_wfi):
+        // The lines variants name cache lines: the whole table is read again, a superset.
+        return rasterizer->DescriptorCacheInvalidated(true);
+    case MAXWELL3D_REG_INDEX(invalidate_texture_header_cache):
+    case MAXWELL3D_REG_INDEX(invalidate_texture_header_cache_lines):
+    case MAXWELL3D_REG_INDEX(invalidate_texture_header_cache_no_wfi):
+        return rasterizer->DescriptorCacheInvalidated(false);
     case MAXWELL3D_REG_INDEX(invalidate_texture_data_cache):
+        rasterizer->TextureDataCacheInvalidated();
         rasterizer->InvalidateGPUCache();
         return rasterizer->WaitForIdle();
+    case MAXWELL3D_REG_INDEX(invalidate_texture_cache_no_wfi):
+    case MAXWELL3D_REG_INDEX(invalidate_texture_data_cache_lines):
+        rasterizer->TextureDataCacheInvalidated();
+        draw_manager.ProcessMethodCall(*this, method, argument);
+        return;
     case MAXWELL3D_REG_INDEX(tiled_cache_barrier):
+        rasterizer->TextureDataCacheInvalidated();
         return rasterizer->TiledCacheBarrier();
     default:
         draw_manager.ProcessMethodCall(*this, method, argument);
@@ -381,7 +409,9 @@ void Maxwell3D::CallMacroMethod(Core::System& system, u32 method, const std::vec
         ((method - MacroRegistersStart) >> 1) % static_cast<u32>(macro_positions.size());
 
     // Execute the current macro.
+    VideoCore::LookaheadDiag::SetInMacro(true);
     macro_engine.Execute(system, *this, macro_positions[entry], parameters);
+    VideoCore::LookaheadDiag::SetInMacro(false);
     draw_manager.DrawDeferred(*this);
 }
 

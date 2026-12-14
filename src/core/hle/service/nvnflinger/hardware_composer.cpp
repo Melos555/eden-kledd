@@ -7,7 +7,9 @@
 #include <optional>
 
 #include <boost/container/small_vector.hpp>
-#include "common/settings.h"
+
+#include "core/arm/dynarmic/jit_warmup.h"
+#include "common/logging.h"
 
 #include "core/hle/service/nvdrv/devices/nvdisp_disp0.h"
 #include "core/hle/service/nvnflinger/buffer_item.h"
@@ -73,11 +75,6 @@ u32 HardwareComposer::ComposeLocked(f32* out_speed_scale, Display& display,
 
     // Wait for the previous composite, bounding the number of in-flight composites.
     nvdisp.WaitForComposite();
-    // eden-kledd: older timing (before #4548), buffers come back on the next compose
-    constexpr bool early_release = false; // eden-kledd D preset: locked off (more responsive)
-    if (!early_release) {
-        this->ReleaseFramebuffersLocked(display);
-    }
 
     // Determine the number of vsync periods to wait before composing again.
     std::optional<s32> swap_interval{};
@@ -158,6 +155,10 @@ u32 HardwareComposer::ComposeLocked(f32* out_speed_scale, Display& display,
         }
     }
 
+    if (swap_interval) {
+        Core::JitWarmup::Instance().SetSwapInterval(*swap_interval);
+    }
+
     // If any new buffers were acquired, we can present.
     if (has_acquired_buffer && !composition_stack.empty()) {
         // Sort back-to-front: lower z first, higher z last so top-most draws last (on top).
@@ -171,19 +172,18 @@ u32 HardwareComposer::ComposeLocked(f32* out_speed_scale, Display& display,
     // Advance by 1 frame (60 FPS compositing)
     m_frame_number += 1;
 
-    // Release framebuffers once the frame has been handed to the compositor. This happens
-    // within the same vsync period as the acquire (release_frame_number is checked against
-    // the advanced counter), so the producer gets its buffers back immediately instead of
-    // losing a queue slot for a whole frame.
+    // Release framebuffers once the frame has been handed to the compositor and the GPU has
+    // finished rendering them. This happens within the same vsync period as the acquire
+    // (release_frame_number is checked against the advanced counter) unless the GPU is behind,
+    // so the producer gets its buffers back without losing a queue slot for a whole frame.
     // TODO: support release fences; releasing before the composite has finished can tear.
-    if (early_release) {
-        this->ReleaseFramebuffersLocked(display);
-    }
+    this->ReleaseFramebuffersLocked(display, nvdisp);
 
     return 1;
 }
 
-void HardwareComposer::ReleaseFramebuffersLocked(Display& display) {
+void HardwareComposer::ReleaseFramebuffersLocked(Display& display,
+                                                 Nvidia::Devices::nvdisp_disp0& nvdisp) {
     for (auto& [layer_id, framebuffer] : m_framebuffers) {
         if (!framebuffer.is_acquired) {
             continue;
@@ -197,6 +197,23 @@ void HardwareComposer::ReleaseFramebuffersLocked(Display& display) {
         if (!layer->is_overlay && framebuffer.release_frame_number > m_frame_number) {
             continue;
         }
+        // A display can't give a buffer back before the GPU has finished rendering it. That is
+        // what limits how far a game gets ahead of the GPU (it waits for a free buffer), and
+        // games size their per-frame resources by that limit.
+        const auto& fence = framebuffer.item.fence;
+        bool rendered = true;
+        for (u32 i = 0; i < fence.num_fences; ++i) {
+            rendered &= nvdisp.IsFenceSignalled(fence.fences[i]);
+        }
+        if (!rendered) {
+            ++framebuffer.vsyncs_held_for_gpu;
+            continue;
+        }
+        if (framebuffer.vsyncs_held_for_gpu > 1) {
+            LOG_INFO(Service_Nvnflinger, "Frame buffer returned {} vsyncs late: the GPU was behind",
+                     framebuffer.vsyncs_held_for_gpu);
+        }
+        framebuffer.vsyncs_held_for_gpu = 0;
 
         layer->buffer_item_consumer->ReleaseBuffer(framebuffer.item, android::Fence::NoFence());
         framebuffer.is_acquired = false;

@@ -4,14 +4,20 @@
 // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <chrono>
+
+#include "common/thread_cpu.h"
 #include "core/file_sys/errors.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_storage.h"
+#include "core/hle/service/filesystem/fsp/romfs_read_hints.h"
 
 namespace Service::FileSystem {
 
-IStorage::IStorage(Core::System& system_, FileSys::VirtualFile backend_)
-    : ServiceFramework{system_, "IStorage"}, backend(std::move(backend_)) {
+IStorage::IStorage(Core::System& system_, FileSys::VirtualFile backend_,
+                   std::shared_ptr<RomFsReadHints> hints_)
+    : ServiceFramework{system_, "IStorage"}, backend(std::move(backend_)),
+      hints(std::move(hints_)) {
     static const FunctionInfo functions[] = {
         {0, D<&IStorage::Read>, "Read"},
         {1, nullptr, "Write"},
@@ -32,7 +38,17 @@ Result IStorage::Read(
     R_UNLESS(offset >= 0, FileSys::ResultInvalidOffset);
 
     // Read the data from the Storage backend
+    const auto start = std::chrono::steady_clock::now();
     backend->Read(out_bytes.data(), length, offset);
+    Common::ThreadCpu::AddFileRead(
+        static_cast<unsigned long long>(length),
+        static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            std::chrono::steady_clock::now() - start)
+                                            .count()));
+
+    if (hints) {
+        hints->OnRead(static_cast<u64>(offset), static_cast<u64>(length));
+    }
 
     R_SUCCEED();
 }

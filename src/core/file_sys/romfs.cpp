@@ -128,6 +128,57 @@ void ProcessDirectory(const RomFSTraversalContext& ctx, u32 this_dir_offset,
 }
 } // Anonymous namespace
 
+std::vector<RomFSFileLocation> ListRomFSFiles(const VirtualFile& file) {
+    std::vector<RomFSFileLocation> out;
+    if (!file) {
+        return out;
+    }
+    RomFSTraversalContext ctx{};
+    if (file->ReadObject(&ctx.header) != sizeof(RomFSHeader) ||
+        ctx.header.header_size != sizeof(RomFSHeader)) {
+        return out;
+    }
+    ctx.file = file;
+    ctx.directory_meta =
+        file->ReadBytes(ctx.header.directory_meta.size, ctx.header.directory_meta.offset);
+    ctx.file_meta = file->ReadBytes(ctx.header.file_meta.size, ctx.header.file_meta.offset);
+    // Bounds the walk on a malformed table (sibling or child links in a cycle).
+    size_t budget = ctx.directory_meta.size() / sizeof(DirectoryEntry) +
+                    ctx.file_meta.size() / sizeof(FileEntry) + 1;
+    struct Pending {
+        u32 dir_offset;
+        std::string prefix;
+    };
+    std::vector<Pending> stack;
+    const auto root = GetDirectoryEntry(ctx, 0).first;
+    if (root.child_file != ROMFS_ENTRY_EMPTY || root.child_dir != ROMFS_ENTRY_EMPTY) {
+        stack.push_back({0, ""});
+    }
+    while (!stack.empty()) {
+        Pending pending = std::move(stack.back());
+        stack.pop_back();
+        const DirectoryEntry dir = GetDirectoryEntry(ctx, pending.dir_offset).first;
+        for (u32 file_offset = dir.child_file; file_offset != ROMFS_ENTRY_EMPTY;) {
+            if (budget-- == 0) {
+                return {};
+            }
+            auto [entry, name] = GetFileEntry(ctx, file_offset);
+            out.push_back({pending.prefix + name, entry.offset + ctx.header.data_offset,
+                           entry.size});
+            file_offset = entry.sibling;
+        }
+        for (u32 child = dir.child_dir; child != ROMFS_ENTRY_EMPTY;) {
+            if (budget-- == 0) {
+                return {};
+            }
+            auto [entry, name] = GetDirectoryEntry(ctx, child);
+            stack.push_back({child, pending.prefix + name + "/"});
+            child = entry.sibling;
+        }
+    }
+    return out;
+}
+
 VirtualDir ExtractRomFS(VirtualFile file) {
     auto root_container = std::make_shared<VectorVfsDirectory>();
     if (!file) {

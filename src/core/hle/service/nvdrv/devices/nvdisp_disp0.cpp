@@ -6,6 +6,7 @@
 
 #include <boost/container/small_vector.hpp>
 
+#include "common/watchdog.h"
 #include "common/adpf.h"
 #include "common/assert.h"
 #include "common/logging.h"
@@ -16,6 +17,7 @@
 #include "core/hle/service/nvdrv/devices/nvdisp_disp0.h"
 #include "core/perf_stats.h"
 #include "video_core/gpu.h"
+#include "video_core/host1x/host1x.h"
 
 namespace Service::Nvidia::Devices {
 
@@ -38,6 +40,22 @@ Tegra::BlendMode ConvertBlending(Service::Nvnflinger::LayerBlending blending) {
 nvdisp_disp0::nvdisp_disp0(Core::System& system_, NvCore::Container& core)
     : nvdevice{system_}, container{core}, nvmap{core.GetNvMapFile()} {}
 nvdisp_disp0::~nvdisp_disp0() = default;
+
+bool nvdisp_disp0::IsFenceSignalled(const NvFence& fence) const {
+    if (fence.id < 0) {
+        return true;
+    }
+    if (static_cast<u32>(fence.id) >= MaxSyncPoints) {
+        // Not a syncpoint: nothing to wait for (the queue already took the buffer with it).
+        LOG_WARNING(Service_NVDRV, "Fence of syncpoint {} out of range", fence.id);
+        return true;
+    }
+    // Syncpoint values wrap: a threshold is reached when the counter is at most 2^31 past it,
+    // the comparison nvdrv's SyncpointManager::HasSyncpointExpired makes.
+    const u32 current =
+        system.Host1x().GetSyncpointManager().GetHostSyncpointValue(static_cast<u32>(fence.id));
+    return static_cast<s32>(current - fence.value) >= 0;
+}
 
 NvResult nvdisp_disp0::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
                               std::span<u8> output) {
@@ -91,6 +109,7 @@ void nvdisp_disp0::Composite(std::span<const Nvnflinger::HwcLayer> sorted_layers
     Common::ADPF::ReportFrameInterval();
     system.SpeedLimiter().DoSpeedLimiting(system.CoreTiming().GetGlobalTimeUs());
     system.GetPerfStats().EndSystemFrame();
+    Common::Watchdog::NotifyFrame();
     system.GetPerfStats().BeginSystemFrame();
 }
 

@@ -170,6 +170,8 @@ public:
 
     void StartDevice(s32 fd, ChannelType type, u32 syncpt);
     void StopDevice(s32 fd, ChannelType type);
+    /// Destroys every NVDEC and VIC instance, with their decoders and queued frames.
+    void StopAllDevices();
 
     void PushEntries(s32 fd, ChCommandHeaderList&& entries) {
         if (auto const nvdec = std::get_if<Tegra::Host1x::Nvdec>(&devices[fd])) {

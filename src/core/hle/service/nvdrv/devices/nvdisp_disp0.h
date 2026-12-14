@@ -42,6 +42,9 @@ public:
 
     void WaitForComposite();
 
+    /// Whether the GPU work a fence stands for has completed (an unused fence always has).
+    bool IsFenceSignalled(const NvFence& fence) const;
+
     Kernel::KEvent* QueryEvent(u32 event_id) override;
 
 private:

@@ -76,12 +76,50 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
                 if (system.IsPoweredOn()) {
                     return;
                 }
+                if (controller_context_menu) {
+                    // A submenu is its own popup window (isAncestorOf stops at windows)
+                    QWidget* popup = QApplication::activePopupWidget();
+                    bool ours = false;
+                    for (QWidget* w = popup; w != nullptr && !ours; w = w->parentWidget()) {
+                        ours = w == controller_context_menu;
+                    }
+                    if (ours) {
+                        QCoreApplication::postEvent(
+                            popup, new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier));
+                    }
+                    return;
+                }
+                if (QApplication::activePopupWidget() || QApplication::activeModalWidget()) {
+                    return;
+                }
                 if (!this->isActiveWindow()) {
                     return;
                 }
                 QKeyEvent* event = new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier);
                 QCoreApplication::postEvent(m_currentView, event);
             });
+
+    connect(
+        controller_navigation, &ControllerNavigation::TriggerContextMenu, this,
+        [this] {
+            if (system.IsPoweredOn() || !isActiveWindow() || QApplication::activePopupWidget() ||
+                QApplication::activeModalWidget() || controller_context_menu) {
+                return;
+            }
+            const QModelIndex current = m_currentView->currentIndex();
+            const QModelIndex selected = current.sibling(current.row(), 0);
+            if (!selected.isValid() ||
+                selected.data(GameListItem::TypeRole).value<GameListItemType>() !=
+                    GameListItemType::Game) {
+                return;
+            }
+            m_currentView->scrollTo(current);
+            const QRect rect = m_currentView->visualRect(current);
+            if (rect.isValid()) {
+                PopupContextMenu(rect.center());
+            }
+        },
+        Qt::QueuedConnection);
 
     connect(item_model, &GameListModel::PopulatingCompleted, this,
             &GameList::OnPopulatingCompleted);
@@ -443,7 +481,9 @@ void GameList::PopupContextMenu(const QPoint& menu_location) {
     default:
         break;
     }
+    controller_context_menu = &context_menu;
     context_menu.exec(m_currentView->viewport()->mapToGlobal(menu_location));
+    controller_context_menu = nullptr;
 }
 
 void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::string& path) {
@@ -476,6 +516,7 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     QMenu* dump_romfs_menu = context_menu.addMenu(tr("Dump RomFS"));
     QAction* dump_romfs = dump_romfs_menu->addAction(tr("Dump RomFS"));
     QAction* dump_romfs_sdmc = dump_romfs_menu->addAction(tr("Dump RomFS to SDMC"));
+    QAction* convert_astc = context_menu.addAction(tr("Convert Exported ASTC Textures to BCn..."));
     QAction* verify_integrity = context_menu.addAction(tr("Verify Integrity"));
     QAction* copy_tid = context_menu.addAction(tr("Copy Title ID to Clipboard"));
 #if !defined(__APPLE__)
@@ -554,6 +595,9 @@ void GameList::AddGamePopup(QMenu& context_menu, u64 program_id, const std::stri
     connect(dump_romfs_sdmc, &QAction::triggered, this, [this, program_id, path]() {
         emit DumpRomFSRequested(program_id, path, DumpRomFSTarget::SDMC);
     });
+    convert_astc->setVisible(program_id != 0);
+    connect(convert_astc, &QAction::triggered, this,
+            [this, program_id, path]() { emit ConvertAstcToBcnRequested(program_id, path); });
     connect(verify_integrity, &QAction::triggered, this,
             [this, path]() { emit VerifyIntegrityRequested(path); });
     connect(copy_tid, &QAction::triggered, this,

@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <string>
+
 #include <optional>
+#include <functional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -73,13 +76,14 @@ struct OverlapResult {
 
 /// Unswizzles only the swizzle blocks of a single-level, single-layer block linear image that
 /// intersect `ranges` (byte offsets from gpu_addr, half-open). Each run of consecutive blocks
-/// along X is decoded as its own small block linear texture into `output`, and one copy per run
-/// covers its texels. Returns nullopt when the image's layout isn't one this handles, so the
-/// caller uploads the whole image instead.
+/// along X is decoded as its own small block linear texture (in parallel) into the buffer
+/// `allocate_output` returns for the total size, called once and only when there is something to
+/// decode, and one copy per run covers its texels. Returns nullopt when the image's layout isn't
+/// one this handles, so the caller uploads the whole image instead.
 [[nodiscard]] std::optional<boost::container::small_vector<BufferImageCopy, 16>>
 UnswizzleImageRanges(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const ImageInfo& info,
                      u64 guest_size_bytes, std::span<const std::pair<u64, u64>> ranges,
-                     std::vector<u8>& output, std::vector<u8>& scratch);
+                     const std::function<std::span<u8>(size_t)>& allocate_output);
 
 /// How the guest pages of a single-level, single-layer block linear image map onto texel boxes:
 /// page p covers page_texels starting at PageOffset(p). Only exists when every page is exactly
@@ -117,6 +121,79 @@ struct SparsePageLayout {
 void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8> output,
                   std::span<BufferImageCopy> copies);
 
+/// Unswizzles a block-linear image (any type but Linear) from its guest bytes.
+[[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> UnswizzleBlockLinearImage(
+    const ImageInfo& info, std::span<const u8> input, std::span<u8> output,
+    std::optional<s32> only_level = std::nullopt);
+
+/// BCn cache keys: CityHash64 over a texture's real ASTC blocks after unswizzling, so padding
+/// in the guest layout (which may hold leftover memory) never changes the key.
+/// XXH3 of the bytes (the hash the BCn cache and its exports use).
+[[nodiscard]] u64 HashBytes(std::span<const u8> bytes);
+
+struct AstcCacheHashes {
+    u64 texture = 0;                       ///< all levels and layers
+    std::vector<std::vector<u64>> levels;  ///< [level][layer]
+};
+[[nodiscard]] AstcCacheHashes HashAstcBlocks(const ImageInfo& info,
+                                             std::span<const u8> unswizzled,
+                                             std::span<const BufferImageCopy> copies);
+[[nodiscard]] AstcCacheHashes HashAstcTexture(const ImageInfo& info, std::span<const u8> guest);
+
+/// One level's block hashes (per layer) and whether its blocks are all valid ASTC, or at least
+/// partly written. Used to match textures the guest streams in level by level.
+struct AstcLevelState {
+    std::vector<u64> layer_hashes;
+    bool complete = false;
+    bool any_written = false;
+};
+
+/// The texture key and every level's state, from a single unswizzle.
+/// Per level block hashes (the whole-texture key isn't needed: BcnCache::FindByLevels).
+struct AstcTextureAnalysis {
+    std::vector<AstcLevelState> levels;
+};
+[[nodiscard]] AstcTextureAnalysis AnalyzeAstcTexture(const ImageInfo& info,
+                                                     std::span<const u8> guest);
+
+/// Per level "guest hashes" of a 2D ASTC texture, computed from its block-linear guest bytes
+/// in place (no unswizzle; GOB padding is left out). These find BCn cache entries; nullopt for
+/// textures that aren't single-sample 2D ASTC. Without scan_blocks the levels' complete and
+/// any_written aren't computed (only the hashes are wanted); without hash_blocks only they are
+/// (layer_hashes stay 0), and a level's scan stops once both are known.
+[[nodiscard]] std::optional<AstcTextureAnalysis> AnalyzeAstcGuest(
+    const ImageInfo& info, std::span<const u8> guest, std::optional<s32> only_level = {},
+    bool scan_blocks = true, bool hash_blocks = true);
+
+/// Where each level of a block-linear texture lies in its guest memory: layer L's level N is
+/// level_sizes[N] bytes at L * layer_stride + level_offsets[N] (the layout AnalyzeAstcGuest reads).
+struct GuestLevelLayout {
+    std::vector<u64> level_offsets;
+    std::vector<u64> level_sizes;
+    u64 layer_stride = 0;
+};
+[[nodiscard]] GuestLevelLayout CalculateGuestLevelLayout(const ImageInfo& info);
+
+/// Whether shaders report which texture array elements they read (on Vulkan): whenever textures
+/// are exported, since only data some shader read since its last write is.
+[[nodiscard]] bool ReadFeedbackEnabled();
+/// EDEN_READ_FEEDBACK=1: read feedback counters in the log, and textures not exported for lack of
+/// a read kept in a prevented/ folder.
+[[nodiscard]] bool ReadFeedbackDiag();
+/// EDEN_READ_FEEDBACK=all: as =1, and every reported view counts as read (checks the CPU side).
+/// EDEN_READ_FEEDBACK=off: no read feedback (exports use the draws' views, for comparisons).
+[[nodiscard]] bool ReadFeedbackAssumeRead();
+/// EDEN_READ_FEEDBACK=late: as =1, and feedback shaders whose coverage the shader decides don't use
+/// VK_AMD_shader_early_and_late_fragment_tests (they run late depth tests, as on GPUs without
+/// it): measures what read feedback costs on those GPUs.
+[[nodiscard]] bool ReadFeedbackWithoutEarlyAndLateTests();
+
+/// Diagnostics (ReadFeedbackDiag): writes a texture as <dir>/<key>.astc (its block-linear guest
+/// bytes) and <dir>/<key>.astc.json (the Eden ImageInfo to read them with), for inspection. Not
+/// an export the converter reads (those are level sets, SaveAstcLevels).
+void WriteAstcGuestExport(const ImageInfo& info, std::span<const u8> guest, u64 key,
+                          const std::string& dir);
+
 [[nodiscard]] boost::container::small_vector<BufferImageCopy, 16> FullDownloadCopies(
     const ImageInfo& info);
 
@@ -137,6 +214,26 @@ void SwizzleImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr, const Ima
 
 [[nodiscard]] bool IsPitchLinearSameSize(const ImageInfo& lhs, const ImageInfo& rhs,
                                          bool strict_size) noexcept;
+
+/// A rectangle of texels, [x0, x1) x [y0, y1).
+struct TexelRect {
+    u32 x0;
+    u32 y0;
+    u32 x1;
+    u32 y1;
+};
+
+/// The guest byte ranges of the swizzle blocks of a single-level, single-layer 2D block linear
+/// image that the rectangles don't cover entirely (merged, ascending). nullopt for layouts this
+/// doesn't handle.
+[[nodiscard]] std::optional<std::vector<std::pair<u64, u64>>> UncoveredBlockRanges(
+    const ImageInfo& info, std::span<const TexelRect> covered);
+
+/// Whether the single-level 2D image `single` lays out its memory exactly as level `level` of
+/// `image` does: same format and samples, the same block shape for that level and the same
+/// number of blocks per row and column (sizes may differ by the padding inside the blocks).
+[[nodiscard]] bool IsSameLayoutAsLevel(const ImageInfo& image, u32 level,
+                                       const ImageInfo& single) noexcept;
 
 [[nodiscard]] bool IsBlockLinearSizeCompatibleBPPRelaxed(const ImageInfo& lhs, const ImageInfo& rhs,
                                                          u32 lhs_level, u32 rhs_level) noexcept;
@@ -166,22 +263,5 @@ void DeduceBlitImages(ImageInfo& dst_info, ImageInfo& src_info, const ImageBase*
                       const ImageBase* src);
 
 [[nodiscard]] u32 MapSizeBytes(const ImageBase& image);
-
-/// eden-kledd: slices per block-linear z group of a single-level 3D image
-[[nodiscard]] u32 ImageSliceGroupSlices(const ImageInfo& info);
-
-/// eden-kledd: guest (swizzled) bytes of one z group of a single-level 3D image, or 0 when the
-/// layout is not one this code handles
-[[nodiscard]] u64 ImageSliceGroupBytes(const ImageInfo& info, u64 guest_size_bytes);
-
-/// eden-kledd: host (linear) bytes of one full z group after unswizzling
-[[nodiscard]] u64 ImageSliceGroupHostBytes(const ImageInfo& info);
-
-/// eden-kledd: unswizzles one z group from its guest bytes into output (sized for a full group)
-/// and returns the copy that uploads slices [z_start, z_start + z_count) from buffer_offset.
-[[nodiscard]] BufferImageCopy UnswizzleImageSliceGroup(const ImageInfo& info,
-                                                       std::span<const u8> input,
-                                                       std::span<u8> output, u32 z_start,
-                                                       u32 z_count, size_t buffer_offset);
 
 } // namespace VideoCommon

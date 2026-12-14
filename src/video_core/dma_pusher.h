@@ -14,6 +14,7 @@
 #include <queue>
 
 #include "common/bit_field.h"
+#include "video_core/lookahead_diag.h"
 #include "common/common_types.h"
 #include "common/scratch_buffer.h"
 #include "video_core/engines/engine_interface.h"
@@ -149,6 +150,11 @@ private:
 
     void CallMethod(u32 argument);
     void CallMultiMethod(const u32* base_start, u32 num_methods);
+
+    /// EDEN_LOOKAHEAD_DIAG: reads the rest of the command list being processed, without executing
+    /// it, for the shader addresses its commands write (VideoCore::LookaheadDiag).
+    static VideoCore::LookaheadDiag::ScanResult ScanAhead(
+        void* pusher, const VideoCore::LookaheadDiag::ShaderState& state);
 
 public:
     Common::ScratchBuffer<CommandHeader> command_headers; ///< Buffer for list of commands fetched at once

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: 2014 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -69,6 +72,10 @@ public:
     // Clear the entire instruction cache for this CPU.
     virtual void ClearInstructionCache() = 0;
 
+    /// Starts compiling the application's JIT warm-up list (JitWarmup) in the background; the
+    /// core's first run waits for it. Only for JITs that keep compiled code.
+    virtual void StartJitWarmup() {}
+
     // Clear a range of the instruction cache for this CPU.
     virtual void InvalidateCacheRange(u64 addr, std::size_t size) = 0;
 
@@ -96,6 +103,7 @@ public:
 
     // Stack trace generation.
     void LogBacktrace(Kernel::KProcess* process) const;
+    void LogPointedMemory(Kernel::KProcess* process, std::span<const u64, 32> xreg) const;
 
     // Debug functionality.
     virtual const Kernel::DebugWatchpoint* HaltedWatchpoint() const = 0;

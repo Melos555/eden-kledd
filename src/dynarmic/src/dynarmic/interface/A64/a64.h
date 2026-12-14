@@ -44,6 +44,10 @@ public:
      */
     void ClearCache();
 
+    /// Compiles the block at this location descriptor (as passed to UserCallbacks::BlockCompiled)
+    /// unless it is already in the cache. Not to be called while executing.
+    void CompileBlock(std::uint64_t location);
+
     /**
      * Invalidate the code cache at a range of addresses.
      * @param start_address The starting address of the range to invalidate.

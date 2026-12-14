@@ -5,10 +5,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "video_core/host1x/vic_gpu.h"
 
 #include <optional>
 #include <span>
 #include <utility>
+
+#include <boost/container/small_vector.hpp>
 
 #include "common/common_types.h"
 #include "video_core/engines/maxwell_3d.h"
@@ -121,22 +124,19 @@ private:
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
 
-/// eden-kledd: encodes an RGBA8 storage image into BC7 blocks in a storage buffer (mode 6)
-class BC7EncodePass final : public ComputePass {
+class VicPass final : public ComputePass {
 public:
-    explicit BC7EncodePass(const Device& device_, Scheduler& scheduler_,
-                           DescriptorPool& descriptor_pool_,
-                           ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
-    ~BC7EncodePass();
-
-    /// Records the encode of one mip level. Must be called outside a render pass with the
-    /// source view in GENERAL layout. Writes blocks starting at out_offset (in bytes).
-    void Encode(VkImageView src_view, u32 width, u32 height, u32 layers, VkBuffer out_buffer,
-                VkDeviceSize out_offset, VkDeviceSize out_size);
-
+    VicPass(const Device& device, Scheduler& scheduler, DescriptorPool& pool,
+            ComputePassDescriptorQueue& queue, bool texture_input = false);
+    void Run(Image& image, const StagingBufferRef& input, VkBuffer surface, u64 surface_size,
+             VkBuffer raw_slot, u64 raw_size, const Tegra::Host1x::VicGpuParams& params);
+    void RunTextures(Image& image, const std::array<VkImageView, 3>& views, VkSampler sampler,
+                     VkBuffer surface, u64 surface_size, VkBuffer raw_slot, u64 raw_size,
+                     const Tegra::Host1x::VicGpuParams& params);
 private:
+    void Dispatch(Image& image, const void* descriptors, const Tegra::Host1x::VicGpuParams& params);
     Scheduler& scheduler;
-    ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+    ComputePassDescriptorQueue& queue;
 };
 
 class ASTCDecoderPass final : public ComputePass {
@@ -155,21 +155,34 @@ public:
                   std::span<const std::pair<u32, u32>> rows = {});
 
 private:
-    /// eden-kledd: decode ASTC into a temporary RGBA8 image, then encode BC7 on the GPU
-    void AssembleBC7(Image& image, const StagingBufferRef& map,
-                     std::span<const VideoCommon::SwizzleParameters> swizzles);
-
-    void RecordDecode(Image& image, const StagingBufferRef& map,
-                      const VideoCommon::SwizzleParameters& swizzle, VkImageView dst_view);
-
     Scheduler& scheduler;
     StagingBufferPool& staging_buffer_pool;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
     MemoryAllocator& memory_allocator;
-    DescriptorPool& descriptor_pool;
-    std::optional<BC7EncodePass> bc7_encode_pass;
     /// Default subgroup size, for blocks too large to gain from the wave32 pipeline.
     vk::Pipeline large_block_pipeline;
+};
+
+class BlockLinearUnswizzle2DBufferPass final : public ComputePass {
+public:
+    explicit BlockLinearUnswizzle2DBufferPass(
+        const Device& device_, Scheduler& scheduler_, DescriptorPool& descriptor_pool_,
+        StagingBufferPool& staging_buffer_pool_,
+        ComputePassDescriptorQueue& compute_pass_descriptor_queue_);
+    ~BlockLinearUnswizzle2DBufferPass();
+
+    /// Returns true when the guest layout of the image can be unswizzled by this pass
+    [[nodiscard]] static bool IsSupported(const Image& image);
+
+    /// Unswizzles the block linear guest data of the image, read from a GPU buffer, into a linear
+    /// buffer. Returns the linear buffer and the copies that upload it into the image.
+    std::pair<VkBuffer, boost::container::small_vector<VkBufferImageCopy, 16>> Unswizzle(
+        Image& image, VkBuffer src_buffer, VkDeviceSize src_offset);
+
+private:
+    Scheduler& scheduler;
+    StagingBufferPool& staging_buffer_pool;
+    ComputePassDescriptorQueue& compute_pass_descriptor_queue;
 };
 
 class BlockLinearUnswizzle3DPass final : public ComputePass {
@@ -183,22 +196,15 @@ public:
     void Unswizzle(Image& image,
                    const StagingBufferRef& swizzled,
                    std::span<const VideoCommon::SwizzleParameters> swizzles,
-                   u32 z_src_start, u32 z_image_start, u32 z_count,
-                   std::span<const u8> slice_has_data,
-                   bool image_already_uploaded);
+                   u32 z_start, u32 z_count);
 
     void UnswizzleChunk(
-        Image &image,
-        const BlockLinearSwizzle3DParams &params,
+        Image& image,
+        const StagingBufferRef& swizzled,
+        const VideoCommon::SwizzleParameters& sw,
+        const BlockLinearSwizzle3DParams& params,
         u32 blocks_x, u32 blocks_y,
-        u32 z_src, u32 z_dst, u32 z_count,
-        u32 src_buffer_byte_bias);
-
-    void UnswizzleZeroChunk(
-        Image &image,
-        u32 blocks_x, u32 blocks_y,
-        u32 bytes_per_block,
-        u32 z_dst, u32 z_count);
+        u32 z_start, u32 z_count);
 
 private:
     Scheduler& scheduler;

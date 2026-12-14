@@ -41,8 +41,6 @@ using VideoCommon::NUM_RT;
 using VideoCommon::Region2D;
 using VideoCommon::RenderTargets;
 
-using VideoCore::Surface::PixelFormat;
-
 struct FormatProperties {
     GLenum compatibility_class;
     bool compatibility_by_size;
@@ -124,15 +122,11 @@ public:
 
     void AccelerateImageUpload(Image& image, const StagingBufferMap& map,
                                std::span<const VideoCommon::SwizzleParameters> swizzles,
-                               u32 z_src_start, u32 z_image_start, u32 z_count,
-                               std::span<const u8> slice_has_data = {},
-                               bool image_already_uploaded = false);
+                               u32 z_start, u32 z_count);
 
     void InsertUploadMemoryBarrier();
 
     void TransitionImageLayout(Image& image) {}
-
-    void SynchronizePendingGpuWrite(Image& image) {}
 
     FormatProperties FormatInfo(VideoCommon::ImageType type, GLenum internal_format) const;
 
@@ -146,8 +140,6 @@ public:
     }
 
     bool HasNativeASTC() const noexcept;
-
-    void ReleaseSparseUnswizzleBuffer(Image& image) {}
 
     void TickFrame() {}
 
@@ -217,15 +209,15 @@ public:
     void DownloadMemory(StagingBufferMap& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
-    /// eden-kledd: split depth/stencil downloads are only implemented for Vulkan
-    [[nodiscard]] bool KleddCanSplitDepthStencil() const {
+    /// Split depth/stencil downloads are only implemented on Vulkan
+    [[nodiscard]] bool CanSplitDepthStencil() const {
         return false;
     }
-    [[nodiscard]] bool KleddDepthIsFloat() const {
+    [[nodiscard]] bool IsDepthFloat() const {
         return false;
     }
-    size_t kledd_stencil_split = 0;
-    bool kledd_copy_scaled = false;
+    size_t stencil_split_offset = 0;
+    bool copy_from_scaled = false;
 
     GLuint StorageHandle() noexcept;
 

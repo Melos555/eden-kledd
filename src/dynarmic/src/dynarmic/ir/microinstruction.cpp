@@ -41,7 +41,7 @@ Type Inst::GetType() const {
     return GetTypeOf(op);
 }
 
-void Inst::SetArg(size_t index, Value value) noexcept {
+void Inst::SetArg(size_t index, const Value& value) noexcept {
     DEBUG_ASSERT(index < GetNumArgsOf(op));
     DEBUG_ASSERT(AreTypesCompatible(value.GetType(), GetArgTypeOf(op, index)));
     //DEBUG_ASSERT(index < GetNumArgsOf(op) && "Inst::SetArg: index {} >= number of arguments of {} ({})", index, op, GetNumArgsOf(op));

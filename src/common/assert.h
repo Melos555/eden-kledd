@@ -23,13 +23,12 @@ void AssertFailSoftImpl();
 #define YUZU_NO_INLINE __attribute__((noinline))
 #endif
 
+// The condition is checked inline; only the failure path is out of line. (A lambda wrapping the
+// check made every assert a call and kept what the condition reads in memory.)
 #define ASSERT_MSG(_a_, ...)                                                                       \
-    ([&]() YUZU_NO_INLINE {                                                                         \
-        auto&& assert_condition = (_a_);                                                           \
-        if (!(assert_condition)) [[unlikely]] {                                                   \
-            LOG_CRITICAL(Debug, __FILE__ ": assert " __VA_ARGS__);                                \
-            AssertFailSoftImpl();                                                                  \
-        }                                                                                          \
+    ((_a_) ? void(0) : [&]() YUZU_NO_INLINE {                                                      \
+        LOG_CRITICAL(Debug, __FILE__ ": assert " __VA_ARGS__);                                     \
+        AssertFailSoftImpl();                                                                      \
     }())
 #define ASSERT(_a_) ASSERT_MSG(_a_, "{}", #_a_)
 

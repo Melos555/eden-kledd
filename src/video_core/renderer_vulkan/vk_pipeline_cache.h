@@ -7,13 +7,16 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <type_traits>
 #include "common/container/unordered_map.h"
+#include <unordered_set>
 #include <vector>
 
 #include "common/common_types.h"
@@ -30,6 +33,7 @@
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
+#include "video_core/renderer_vulkan/vk_pipeline_library.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "video_core/shader_cache.h"
 
@@ -104,6 +108,12 @@ struct ShaderPools {
 
 class PipelineCache : public VideoCommon::ShaderCache {
 public:
+    /// Whether guest pipelines take their vertex strides from vkCmdBindVertexBuffers2.
+    [[nodiscard]] bool UsesBoundVertexStrides() const noexcept {
+        return dynamic_features.has_extended_dynamic_state &&
+               !dynamic_features.has_dynamic_vertex_input;
+    }
+
     explicit PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_, const Device& device,
                            Scheduler& scheduler, DescriptorPool& descriptor_pool,
                            GuestDescriptorQueue& guest_descriptor_queue,
@@ -126,10 +136,47 @@ private:
 
     std::unique_ptr<GraphicsPipeline> CreateGraphicsPipeline();
 
+    /// Asynchronous translation (with asynchronous shaders): a new graphics pipeline is translated,
+    /// emitted and built on the pipeline workers from a snapshot of its environments taken at the
+    /// draw (VideoCommon::GraphicsSnapshotEnvironment), instead of translating on the GPU thread.
+    struct PendingGraphicsPipeline {
+        std::vector<std::unique_ptr<VideoCommon::GraphicsSnapshotEnvironment>> snapshots;
+        std::unique_ptr<GraphicsPipeline> pipeline; ///< Set by the job
+        bool may_write_memory{};                    ///< CodeMayWriteMemory of a stage
+        bool done{};                                ///< Under the cache's pending_mutex
+        /// A worker's translation read shader code outside the snapshot (live memory, later
+        /// than the draw): not installed, the key is built at a draw instead.
+        bool retry_at_draw{};
+        /// Taken by the thread that runs the job: a worker, or the GPU thread for a draw that
+        /// must wait for the pipeline before a worker started it.
+        std::atomic_bool claimed{};
+    };
+    /// Queues the current key's pipeline (GPU thread).
+    void StartAsyncGraphicsPipeline();
+    /// Moves finished pipelines into graphics_cache (GPU thread).
+    void InstallFinishedPipelines();
+    /// Translates, emits and builds a claimed pending pipeline from its snapshots.
+    void RunPendingGraphicsPipeline(const GraphicsPipelineCacheKey& key,
+                                    const std::shared_ptr<PendingGraphicsPipeline>& pending,
+                                    ShaderPools& pools, bool build_in_parallel, bool at_draw);
+    /// The draw's pipeline while it is pending: null to skip the draw, else the pipeline after
+    /// waiting for it, as BuiltPipeline decides for pipelines being built.
+    [[nodiscard]] GraphicsPipeline* PendingPipeline(
+        const std::shared_ptr<PendingGraphicsPipeline>& pending);
+    [[nodiscard]] bool MustWaitForPipeline(bool side_effects) const noexcept;
+
+    /// Whether a graphics pipeline gets descriptor sets per part (pre-rasterization 0, fragment
+    /// 2): the ones built from pipeline libraries (built while playing), or all with
+    /// EDEN_PART_DESCRIPTOR_SETS=1. The others keep one set (pushed where supported).
+    [[nodiscard]] bool UsesPartDescriptorSets(bool at_boot, u64 key_hash) const noexcept {
+        return PartDescriptorSetsEnabled() ||
+               (library_cache && (!at_boot || PipelineLibrariesAtBootTest(key_hash)));
+    }
+
     std::unique_ptr<GraphicsPipeline> CreateGraphicsPipeline(
         ShaderPools& pools, const GraphicsPipelineCacheKey& key,
         std::span<Shader::Environment* const> envs, PipelineStatistics* statistics,
-        bool build_in_parallel);
+        bool build_in_parallel, bool at_boot = false);
 
     std::unique_ptr<ComputePipeline> CreateComputePipeline(const ComputePipelineCacheKey& key,
                                                            const ShaderInfo* shader);
@@ -159,14 +206,45 @@ private:
     VideoCore::ShaderNotify& shader_notify;
     bool use_asynchronous_shaders{};
     bool use_vulkan_pipeline_cache{};
+    /// Shaders report the texture array elements they read (VideoCommon::ReadFeedbackEnabled).
+    bool read_feedback{};
 
     GraphicsPipelineCacheKey graphics_key{};
     GraphicsPipeline* current_pipeline{};
 
     ::Common::unordered_map<ComputePipelineCacheKey, std::unique_ptr<ComputePipeline>> compute_cache;
+    /// EDEN_PIPELINE_LIBRARIES with device support: libraries of the pipelines built while
+    /// playing (before graphics_cache: outlives the pipelines linked from them).
+    std::unique_ptr<PipelineLibraryCache> library_cache;
     ::Common::unordered_map<GraphicsPipelineCacheKey, std::unique_ptr<GraphicsPipeline>> graphics_cache;
 
     ShaderPools main_pools;
+
+    /// EDEN_SNAPSHOT_DIAG=1 (diagnostics): how much guest state translating this draw's shaders
+    /// could read (bound constant buffers, the texture header table): what a snapshot taken at
+    /// the draw would copy so translation could run on another thread. New pipelines also time
+    /// that copy.
+    void SnapshotSizeDiag(bool new_pipeline);
+
+    /// EDEN_SHADOW_TRANSLATE=1 (prototype measurement): each new graphics pipeline is also
+    /// translated and emitted on shadow_worker from a snapshot of its environments taken at the
+    /// draw, timed and compared with the SPIR-V the GPU thread made.
+    void ShadowTranslate(const GraphicsPipelineCacheKey& key,
+                         std::span<VideoCommon::GraphicsSnapshotEnvironment* const> envs,
+                         const std::vector<u64>& expected, double snapshot_us,
+                         std::chrono::steady_clock::time_point queued);
+    std::vector<u64>* shadow_expected{};
+
+    bool async_translation{};
+    ::Common::unordered_map<GraphicsPipelineCacheKey, std::shared_ptr<PendingGraphicsPipeline>>
+        pending_graphics; ///< GPU thread only
+    /// Keys whose asynchronous translation read code outside its snapshot: built at the draw.
+    std::unordered_set<GraphicsPipelineCacheKey> keys_built_at_draw;
+    std::mutex pending_mutex;
+    std::condition_variable pending_condvar;
+    std::vector<std::pair<GraphicsPipelineCacheKey, std::shared_ptr<PendingGraphicsPipeline>>>
+        finished_graphics; ///< Under pending_mutex
+    std::atomic_bool any_finished{};
 
     Shader::Profile profile;
     Shader::HostTranslateInfo host_info;
@@ -182,6 +260,7 @@ private:
 
     Common::ThreadWorker workers;
     Common::ThreadWorker serialization_thread;
+    Common::ThreadWorker shadow_worker;
     DynamicFeatures dynamic_features;
 };
 

@@ -5,16 +5,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <utility>
 #include <vector>
 
-#include <fmt/ranges.h>
+#include <format>
 
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
+#include "common/fs/fs.h"
+#include "common/fs/path_util.h"
 #include "common/literals.h"
+#include "common/logging.h"
+#include "video_core/frame_diag.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_staging_buffer_pool.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -98,13 +107,162 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     ASSERT_MSG(!stream_pointer.empty(), "Stream buffer must be host visible!");
 }
 
-StagingBufferPool::~StagingBufferPool() = default;
+StagingBufferPool::~StagingBufferPool() {
+    SaveUploadProfile();
+}
+
+namespace {
+/// A title's upload profile: lines of "<log2 size> <count>" after a version line.
+constexpr std::string_view UPLOAD_PROFILE_VERSION = "eden-upload-profile 1";
+
+std::filesystem::path UploadProfilePath(u64 title_id) {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "upload" /
+           std::format("{:016X}.txt", title_id);
+}
+} // Anonymous namespace
+
+void StagingBufferPool::ReserveUploadBuffers(u64 title_id) {
+    profile_title = title_id;
+    {
+        std::ifstream file{UploadProfilePath(title_id)};
+        std::string line;
+        if (file && std::getline(file, line) && line == UPLOAD_PROFILE_VERSION) {
+            u32 log2{};
+            u32 count{};
+            while (file >> log2 >> count) {
+                if (log2 >= UPLOAD_RETAIN_MIN_LOG2 && log2 < NUM_LEVELS && count < 1024) {
+                    loaded_profile[log2] = count;
+                }
+            }
+        }
+    }
+    for (size_t log2 = 0; log2 < NUM_LEVELS; ++log2) {
+        upload_peaks[log2] = (std::max)(upload_peaks[log2], loaded_profile[log2]);
+    }
+    if (std::getenv("EDEN_NO_UPLOAD_RESERVE") != nullptr) {
+        return;
+    }
+    // Smallest first, within the retained budget (more would be released again): the sizes an
+    // area's textures take come before a rare huge upload that would crowd them out.
+    std::vector<std::span<u8>> spans;
+    u64 bytes = 0;
+    for (size_t log2 = UPLOAD_RETAIN_MIN_LOG2; log2 < NUM_LEVELS; ++log2) {
+        const size_t have = upload_cache[log2].entries.size();
+        for (u32 i = static_cast<u32>(have); i < loaded_profile[log2]; ++i) {
+            const u64 size = u64{1} << log2;
+            if (bytes + size > UPLOAD_RETAIN_BYTES) {
+                break;
+            }
+            const StagingBufferRef ref = CreateStagingBuffer(size, MemoryUsage::Upload, true);
+            if (ref.mapped_span.empty()) {
+                continue;
+            }
+            bytes += size;
+            upload_reserve.push_back(ref);
+            spans.push_back(ref.mapped_span);
+        }
+    }
+    if (spans.empty()) {
+        LOG_INFO(Render_Vulkan, "Upload reserve for {:016X}: none (no large uploads profiled yet)",
+                 title_id);
+        return;
+    }
+    LOG_INFO(Render_Vulkan, "Upload reserve for {:016X}: {} buffers, {} MiB (profiled)", title_id,
+             spans.size(), bytes >> 20);
+    prefault_thread = std::jthread([this, spans = std::move(spans)] {
+        for (const std::span<u8> span : spans) {
+            std::memset(span.data(), 0, span.size());
+        }
+        upload_reserve_written.store(true, std::memory_order_release);
+    });
+}
 
 StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
     if (!deferred && usage == MemoryUsage::Upload && size <= region_size) {
         return GetStreamBuffer(size);
     }
     return GetStagingBuffer(size, usage, deferred);
+}
+
+std::optional<StagingBufferRef> StagingBufferPool::RequestCachedUpload(size_t size) {
+    return GetCachedRingSlice(size);
+}
+
+std::optional<StagingBufferRef> StagingBufferPool::GetCachedRingSlice(size_t size) {
+    // Ring size: room for a burst of new textures in one frame (an MP4 cutscene start loads
+    // ~150-180 MiB of BCn data in one frame), like the stream buffer's.
+    constexpr size_t CACHED_RING_SIZE = MAX_STREAM_BUFFER_SIZE;
+    if (cached_ring_failed || size == 0 || size > CACHED_RING_SIZE / 2) {
+        return std::nullopt;
+    }
+    if (!cached_ring) {
+        VkBufferCreateInfo ci{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .pNext = nullptr,
+            .flags = 0,
+            .size = CACHED_RING_SIZE,
+            .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = 0,
+            .pQueueFamilyIndices = nullptr,
+        };
+        CachedRing ring;
+        // Filled by worker threads and submitted without a flush: host-coherent memory only.
+        ring.buffer = memory_allocator.CreateCoherentBuffer(ci, MemoryUsage::Download);
+        ring.pointer = ring.buffer.Mapped();
+        if (ring.pointer.empty() || !ring.buffer.IsHostCoherent()) {
+            cached_ring_failed = true;
+            return std::nullopt;
+        }
+        if (device.HasDebuggingToolAttached()) {
+            ring.buffer.SetObjectNameEXT("Cached Upload Ring");
+        }
+        ring.size = CACHED_RING_SIZE;
+        ring.region_size = CACHED_RING_SIZE / NUM_SYNCS;
+        cached_ring.emplace(std::move(ring));
+    }
+    CachedRing& ring = *cached_ring;
+    const auto region = [&ring](size_t iter) { return iter / ring.region_size; };
+    // The same scheme as GetStreamBuffer: regions handed out since the last call are stamped
+    // with the current tick, and a region is reused once the GPU has passed its tick.
+    if (AreCachedRingRegionsActive(region(ring.free_iterator) + 1,
+                                   (std::min)(region(ring.iterator + size) + 1, NUM_SYNCS))) {
+        return std::nullopt;
+    }
+    const u64 current_tick = scheduler.CurrentTick();
+    std::fill(ring.sync_ticks.begin() + region(ring.used_iterator),
+              ring.sync_ticks.begin() + region(ring.iterator), current_tick);
+    ring.used_iterator = ring.iterator;
+    ring.free_iterator = (std::max)(ring.free_iterator, ring.iterator + size);
+    if (ring.iterator + size >= ring.size) {
+        // The start must be free before the cursors move there (as GetStreamBuffer).
+        if (AreCachedRingRegionsActive(0, region(size) + 1)) {
+            return std::nullopt;
+        }
+        std::fill(ring.sync_ticks.begin() + region(ring.used_iterator), ring.sync_ticks.end(),
+                  current_tick);
+        ring.used_iterator = 0;
+        ring.iterator = 0;
+        ring.free_iterator = size;
+    }
+    const size_t offset = ring.iterator;
+    ring.iterator = Common::AlignUp(ring.iterator + size, MAX_ALIGNMENT);
+    return StagingBufferRef{
+        .buffer = *ring.buffer,
+        .device_address = ring.address,
+        .offset = static_cast<VkDeviceSize>(offset),
+        .mapped_span = ring.pointer.subspan(offset, size),
+        .usage{},
+        .log2_level{},
+        .index{},
+    };
+}
+
+bool StagingBufferPool::AreCachedRingRegionsActive(size_t region_begin, size_t region_end) const {
+    const u64 gpu_tick = scheduler.GetMasterSemaphore().KnownGpuTick();
+    return std::any_of(cached_ring->sync_ticks.begin() + region_begin,
+                       cached_ring->sync_ticks.begin() + region_end,
+                       [gpu_tick](u64 sync_tick) { return gpu_tick < sync_tick; });
 }
 
 void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
@@ -119,8 +277,56 @@ void StagingBufferPool::FreeDeferred(StagingBufferRef& ref) {
     it->deferred = false;
 }
 
+void StagingBufferPool::SaveUploadProfile() {
+    if (profile_title == 0 || upload_peaks == loaded_profile) {
+        return;
+    }
+    loaded_profile = upload_peaks;
+    const auto path = UploadProfilePath(profile_title);
+    if (!Common::FS::CreateDirs(path.parent_path())) {
+        return;
+    }
+    std::ostringstream text;
+    text << UPLOAD_PROFILE_VERSION << '\n';
+    for (size_t log2 = UPLOAD_RETAIN_MIN_LOG2; log2 < NUM_LEVELS; ++log2) {
+        if (upload_peaks[log2] != 0) {
+            text << log2 << ' ' << upload_peaks[log2] << '\n';
+        }
+    }
+    std::ofstream file{path, std::ios::trunc};
+    file << text.str();
+    if (!file) {
+        LOG_ERROR(Render_Vulkan, "Upload profile: can't write {}",
+                  Common::FS::PathToUTF8String(path));
+    }
+}
+
 void StagingBufferPool::TickFrame() {
     current_delete_level = (current_delete_level + 1) % NUM_LEVELS;
+    if (const u64 title = pending_profile_title.exchange(0, std::memory_order_acq_rel);
+        title != 0 && profile_title == 0) {
+        ReserveUploadBuffers(title);
+    }
+    ++frames;
+    for (size_t log2 = UPLOAD_RETAIN_MIN_LOG2; log2 < NUM_LEVELS; ++log2) {
+        const u32 count = static_cast<u32>(upload_cache[log2].entries.size());
+        if (count > upload_peaks[log2]) {
+            upload_peaks[log2] = count;
+            peaks_grew_frame = frames;
+        }
+    }
+    // Saved once the burst of large uploads (an area loading) is over: 10 s at 60 fps.
+    static constexpr u64 SAVE_DELAY_FRAMES = 600;
+    if (peaks_grew_frame != 0 && frames - peaks_grew_frame >= SAVE_DELAY_FRAMES) {
+        peaks_grew_frame = 0;
+        SaveUploadProfile();
+    }
+    if (!upload_reserve.empty() && upload_reserve_written.load(std::memory_order_acquire)) {
+        for (StagingBufferRef& ref : upload_reserve) {
+            FreeDeferred(ref);
+        }
+        upload_reserve.clear();
+    }
 
     ReleaseCache(MemoryUsage::DeviceLocal);
     ReleaseCache(MemoryUsage::Upload);
@@ -140,16 +346,17 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
     free_iterator = (std::max)(free_iterator, iterator + size);
 
     if (iterator + size >= stream_buffer_size) {
+        // The start must be free before the cursors move there: a fallback keeps them, so the
+        // next request checks the start again (else it would take regions still in use).
+        if (AreRegionsActive(0, Region(size) + 1)) {
+            // Avoid waiting for the previous usages to be free
+            return GetStagingBuffer(size, MemoryUsage::Upload);
+        }
         std::fill(sync_ticks.begin() + Region(used_iterator), sync_ticks.begin() + NUM_SYNCS,
                   current_tick);
         used_iterator = 0;
         iterator = 0;
         free_iterator = size;
-
-        if (AreRegionsActive(0, Region(size) + 1)) {
-            // Avoid waiting for the previous usages to be free
-            return GetStagingBuffer(size, MemoryUsage::Upload);
-        }
     }
     const size_t offset = iterator;
     iterator = Common::AlignUp(iterator + size, MAX_ALIGNMENT);
@@ -175,6 +382,7 @@ StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage us
     if (const std::optional<StagingBufferRef> ref = TryGetReservedBuffer(size, usage, deferred)) {
         return *ref;
     }
+    VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::BcnStagingCreated);
     return CreateStagingBuffer(size, usage, deferred);
 }
 
@@ -225,7 +433,7 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
     vk::Buffer buffer = memory_allocator.CreateBuffer(buffer_ci, usage);
     if (device.HasDebuggingToolAttached()) {
         ++buffer_index;
-        buffer.SetObjectNameEXT(fmt::format("Staging Buffer {}", buffer_index).c_str());
+        buffer.SetObjectNameEXT(std::format("Staging Buffer {}", buffer_index).c_str());
     }
     const std::span<u8> mapped_span = buffer.Mapped();
     const VkDeviceAddress buffer_address =
@@ -260,7 +468,30 @@ StagingBufferPool::StagingBuffersCache& StagingBufferPool::GetCache(MemoryUsage 
 }
 
 void StagingBufferPool::ReleaseCache(MemoryUsage usage) {
-    ReleaseLevel(GetCache(usage), current_delete_level);
+    StagingBuffersCache& cache = GetCache(usage);
+    if (usage == MemoryUsage::Upload) {
+        // Free upload buffers are kept while they add up to at most UPLOAD_RETAIN_BYTES: a new
+        // buffer's first writes fault its pages in, about 2.5x the cost of writing a buffer used
+        // before (192 MiB: 26-34 ms against 10.5 ms on RADV), and large uploads (an area's
+        // textures) come in bursts that the per-frame release would otherwise free in between.
+        // Only for large buffers (4 MiB up): small ones are released as before.
+        if (current_delete_level < UPLOAD_RETAIN_MIN_LOG2) {
+            ReleaseLevel(cache, current_delete_level);
+            return;
+        }
+        u64 free_bytes = 0;
+        for (size_t log2 = UPLOAD_RETAIN_MIN_LOG2; log2 < cache.size(); ++log2) {
+            for (const StagingBuffer& entry : cache[log2].entries) {
+                if (scheduler.IsFree(entry.tick)) {
+                    free_bytes += u64{1} << log2;
+                }
+            }
+        }
+        if (free_bytes <= UPLOAD_RETAIN_BYTES) {
+            return;
+        }
+    }
+    ReleaseLevel(cache, current_delete_level);
 }
 
 void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {

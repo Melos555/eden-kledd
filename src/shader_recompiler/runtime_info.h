@@ -89,6 +89,11 @@ struct RuntimeInfo {
 
     bool convert_depth_mode{};
     bool force_early_z{};
+    /// Alpha to coverage: the shader's alpha output turns samples off after it runs
+    bool alpha_to_coverage{};
+    /// Info::uses_read_feedback, but the variant without the feedback stores (for draws with
+    /// nothing to report): the slots buffer stays declared so both variants share one layout.
+    bool omit_read_feedback_stores{};
 
     TessPrimitive tess_primitive{};
     TessSpacing tess_spacing{};

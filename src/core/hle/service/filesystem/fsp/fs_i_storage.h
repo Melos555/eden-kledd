@@ -11,14 +11,21 @@
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/service.h"
 
+#include <memory>
+
 namespace Service::FileSystem {
+
+class RomFsReadHints;
 
 class IStorage final : public ServiceFramework<IStorage> {
 public:
-    explicit IStorage(Core::System& system_, FileSys::VirtualFile backend_);
+    /// hints: the game's RomFS storage's read hints (RomFsReadHints), or nullptr.
+    explicit IStorage(Core::System& system_, FileSys::VirtualFile backend_,
+                      std::shared_ptr<RomFsReadHints> hints_ = nullptr);
 
 private:
     FileSys::VirtualFile backend;
+    std::shared_ptr<RomFsReadHints> hints;
 
     Result Read(
         OutBuffer<BufferAttr_HipcMapAlias | BufferAttr_HipcMapTransferAllowsNonSecure> out_bytes,

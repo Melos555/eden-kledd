@@ -7,7 +7,15 @@
 #pragma once
 
 #include <condition_variable>
+#include <chrono>
+#include <tuple>
+#include <map>
 #include <cstddef>
+#include <deque>
+#include <optional>
+#include <source_location>
+#include <string>
+#include <vector>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -19,6 +27,7 @@
 #include "common/polyfill_thread.h"
 #include "common/settings.h"
 #include "video_core/renderer_vulkan/vk_master_semaphore.h"
+#include "video_core/renderer_vulkan/vk_feedback_targets.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace VideoCommon {
@@ -53,11 +62,27 @@ public:
     /// safe to touch worker resources.
     void WaitWorker();
 
+    /// Records commands into a command buffer of their own and submits it now, after every
+    /// submission so far and before the work recorded since the last one (which is submitted
+    /// later, as usual), then waits for it. For readbacks that depend only on submitted work.
+    void RunApart(const std::function<void(vk::CommandBuffer)>& record);
+
     /// Sends currently recorded work to the worker thread.
     void DispatchWork();
 
-    /// Requests to begin a renderpass.
-    void RequestRenderpass(const Framebuffer* framebuffer);
+    /// Requests to begin a renderpass. Targets sampled while rendered are in the feedback loop
+    /// layout in it (a pass with other ones is ended first).
+    void RequestRenderpass(const Framebuffer* framebuffer, const FeedbackTargets& feedback = {});
+
+    /// Sets whether the next draws have feedback loops on color attachments, as dynamic state
+    /// (Device::IsAttachmentFeedbackLoopDynamicStateSupported; otherwise the pipelines have it).
+    void SetColorFeedbackLoop(bool enable);
+
+    /// Counts a draw of a pass rendering targets in the feedback loop layout (diagnostics).
+    void NoteFeedbackDraw(bool reads) noexcept {
+        ++feedback_stats.draws;
+        feedback_stats.reading_draws += reads ? 1 : 0;
+    }
 
     /// Defers a full-attachment color clear so it becomes the next render pass.
     bool DeferColorClear(const Framebuffer* framebuffer, u32 rt_slot, const VkClearValue& value);
@@ -70,7 +95,14 @@ public:
 
     /// Requests the current execution context to be able to execute operations only allowed outside
     /// of a renderpass.
-    void RequestOutsideRenderPassOperationContext();
+    void RequestOutsideRenderPassOperationContext(
+        std::source_location location = std::source_location::current());
+
+    /// Render passes ended so far: a write inside the render pass being recorded is visible to
+    /// shader reads once this changes (each end records a barrier for its attachments).
+    [[nodiscard]] u64 RenderPassEnds() const noexcept {
+        return render_pass_ends;
+    }
 
     /// Returns true when a render pass is currently active in the scheduler state.
     bool IsRenderPassActive() const {
@@ -78,16 +110,34 @@ public:
     }
 
     /// Update the pipeline to the current execution context.
-    bool UpdateGraphicsPipeline(GraphicsPipeline* pipeline);
-
-    /// Update the rescaling state. Returns true if the state has to be updated.
-    bool UpdateRescaling(bool is_rescaling);
+    /// plain: the pipeline's variant without read feedback stores (see GraphicsPipeline).
+    bool UpdateGraphicsPipeline(GraphicsPipeline* pipeline, bool plain = false);
 
     /// Returns true when the descriptor buffer chunk has to be bound into the command buffer.
     bool UpdateDescriptorBufferChunk(u32 descriptor_chunk);
 
     /// Invalidates current command buffer state except for render passes
     void InvalidateState();
+
+    /// Changes whenever a render pass begins on a different framebuffer than the previous one.
+    [[nodiscard]] u64 FramebufferGeneration() const noexcept {
+        return framebuffer_generation;
+    }
+
+    /// Counts draws that write depth, and guest texture data cache invalidations: a depth
+    /// snapshot sampled in place of the attachment stays valid until both happened after it.
+    void NoteDepthWrite() noexcept {
+        ++depth_writes;
+    }
+    [[nodiscard]] u64 DepthWrites() const noexcept {
+        return depth_writes;
+    }
+    void NoteTextureDataCacheInvalidation() noexcept {
+        ++texture_invalidations;
+    }
+    [[nodiscard]] u64 TextureDataCacheInvalidations() const noexcept {
+        return texture_invalidations;
+    }
 
     /// Assigns the query cache.
     void SetQueryCache(VideoCommon::QueryCacheBase<QueryCacheParams>& query_cache_) {
@@ -98,6 +148,18 @@ public:
     void RegisterOnSubmit(std::function<void()>&& func) {
         on_submit = std::move(func);
     }
+
+    /// Work that must finish before a submit (CPU writes to staging memory the submitted
+    /// commands read): `ticket` is taken when the submit is requested, `wait` runs on the
+    /// submitting thread right before vkQueueSubmit. Pass empty functions to remove.
+    void SetPreSubmitWait(std::function<u64()> ticket, std::function<void(u64)> wait) {
+        pre_submit_ticket = std::move(ticket);
+        pre_submit_wait = std::move(wait);
+    }
+
+    /// Makes the next submission wait for wait_value on a timeline semaphore that another user of
+    /// the device also submits with (a decoded video frame's), and signal signal_value on it.
+    void AddTimelineDependency(VkSemaphore semaphore, u64 wait_value, u64 signal_value);
 
     /// Send work to a separate thread.
     template <typename T>
@@ -118,6 +180,16 @@ public:
                 command(cmdbuf);
             });
     }
+
+    /// Binds sparse image memory in queue order without waiting on the CPU: after the work
+    /// recorded so far has finished on the GPU, and before any work recorded later starts. The
+    /// bind takes a tick of its own, so tick waits and resource lifetimes cover it. Returns false
+    /// (and does nothing) without timeline semaphores; the caller then has to wait itself.
+    /// Without after_earlier_work the bind doesn't wait for the work submitted before it: for an
+    /// image nothing has used yet; it then waits only for wait_tick, when not 0 (an earlier bind
+    /// of the same image). Returns the bind's tick, 0 without timeline semaphores.
+    u64 BindSparseImage(VkImage image, std::vector<VkSparseImageMemoryBind> binds,
+                        bool after_earlier_work = true, u64 wait_tick = 0);
 
     /// Returns the current command buffer tick.
     [[nodiscard]] u64 CurrentTick() const noexcept {
@@ -170,6 +242,18 @@ public:
     }
 
     std::mutex submit_mutex;
+
+private:
+    /// RunApart's command buffer, made on first use.
+    struct ApartContext {
+        vk::CommandPool pool;
+        vk::CommandBuffers buffers;
+        vk::Fence fence;
+    };
+    std::optional<ApartContext> apart;
+    std::mutex apart_mutex;
+
+public:
 
 private:
     class Command {
@@ -259,8 +343,7 @@ private:
         VkFramebuffer framebuffer{};
         VkExtent2D render_area = {0, 0};
         GraphicsPipeline* graphics_pipeline = nullptr;
-        bool is_rescaling = false;
-        bool rescaling_defined = false;
+        bool graphics_pipeline_plain = false;
         bool needs_state_enable_refresh = false;
         u32 descriptor_buffer_chunk = 0;
         bool descriptor_buffer_bound = false;
@@ -276,10 +359,11 @@ private:
 
     /// Begins a render pass for the given framebuffer, optionally with clear values.
     void BeginRenderPassImpl(const Framebuffer* framebuffer, VkRenderPass renderpass,
-                             const VkClearValue* clear_values, u32 clear_value_count);
+                             const VkClearValue* clear_values, u32 clear_value_count,
+                             const FeedbackTargets& feedback = {});
 
     /// If a deferred clear is pending.
-    void RealizeDeferredClear();
+    void RealizeDeferredClear(const FeedbackTargets& feedback = {});
 
     void WorkerThread(std::stop_token stop_token);
 
@@ -291,7 +375,7 @@ private:
 
     void EndPendingOperations();
 
-    void EndRenderPass();
+    void EndRenderPass(std::source_location location = std::source_location::current());
 
     void AcquireNewChunk();
 
@@ -310,12 +394,67 @@ private:
 
     std::unique_ptr<CommandChunk> chunk;
     std::function<void()> on_submit;
+    std::function<u64()> pre_submit_ticket;
+    std::function<void(u64)> pre_submit_wait;
+    /// Tick of the last sparse bind the next submission has to wait for (worker thread only).
+    u64 sparse_bind_wait_tick = 0;
+    std::vector<TimelineDependency> timeline_dependencies;
 
     State state;
 
     u32 num_renderpass_images = 0;
     std::array<VkImage, 9> renderpass_images{};
     std::array<VkImageSubresourceRange, 9> renderpass_image_ranges{};
+    FeedbackTargets renderpass_feedback{}; ///< transitioned back to GENERAL when the pass ends
+    struct FeedbackStats {
+        u64 passes = 0;
+        u64 draws = 0;
+        u64 reading_draws = 0;
+        u64 pixels = 0; ///< render areas of the passes
+        u32 max_width = 0;
+        u32 max_height = 0;
+    } feedback_stats;
+    /// Last value set by SetColorFeedbackLoop in the command buffer (2: none since its start or
+    /// since a pipeline without the dynamic state, InvalidateState).
+    u32 color_feedback_loop = 2;
+    VkFramebuffer last_framebuffer = VK_NULL_HANDLE;
+    u64 framebuffer_generation = 0;
+
+    /// GPU timing (EDEN_FRAME_DIAG): timestamps at the start of each submission, after its
+    /// uploads, around its render passes and at its end. A submission that takes as long as a
+    /// slow frame on the GPU is logged with its longest parts. GPU thread only.
+    struct GpuTiming {
+        vk::QueryPool pool;
+        /// labels[i]: the work between query i - 1 and query i.
+        std::vector<std::string> labels;
+        u64 tick = 0;
+        u32 passes = 0;
+    };
+    static constexpr u32 GpuTimingQueries = 512;
+    /// EDEN_GPU_TIMING=passes: GPU time by kind of work, logged about once a second.
+    struct GpuPassTotals {
+        std::map<std::string, std::tuple<double, u64, u64>> kinds; ///< ms, passes, draws
+        double total_ms = 0;
+        double split_ms = 0;
+        u64 splits = 0;
+        std::chrono::steady_clock::time_point last_log{};
+    };
+    GpuPassTotals gpu_pass_totals;
+    /// The render pass being recorded resumes the framebuffer of the one before it (a split).
+    bool pass_resumes_framebuffer = false;
+    /// EDEN_GPU_TIMING=passes: where the last render pass was ended, and so where a split comes from.
+    std::string last_pass_end;
+    u64 render_pass_ends = 0;
+    std::string pass_end_before; ///< last_pass_end when the current pass began
+    void GpuTimingStart();
+    void GpuTimingMark(std::string label);
+    void GpuTimingCollect();
+    std::optional<GpuTiming> gpu_timing;
+    std::deque<GpuTiming> gpu_timing_pending;
+    std::vector<vk::QueryPool> gpu_timing_pools;
+    u32 renderpass_requests = 0;
+    u64 depth_writes = 0;
+    u64 texture_invalidations = 0;
 
     std::queue<std::unique_ptr<CommandChunk>> work_queue;
     std::vector<std::unique_ptr<CommandChunk>> chunk_reserve;
@@ -324,6 +463,7 @@ private:
     std::mutex queue_mutex;
     std::condition_variable_any event_cv;
     std::jthread worker_thread;
+    u64 watchdog_state = 0;
 
     std::chrono::steady_clock::duration frame_interval{};
     std::chrono::steady_clock::time_point start_time{};

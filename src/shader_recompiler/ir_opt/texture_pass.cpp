@@ -9,7 +9,6 @@
 #include <optional>
 #include "common/container/unordered_map.h"
 #include <tuple>
-#include <utility>
 #include <limits>
 #include <boost/container/small_vector.hpp>
 
@@ -32,109 +31,158 @@ struct TextureInst {
 
 using TextureInstVector = boost::container::small_vector<TextureInst, 24>;
 
-constexpr u32 DESCRIPTOR_SIZE = 8;
-constexpr u32 DESCRIPTOR_SIZE_SHIFT = u32(std::countr_zero(DESCRIPTOR_SIZE));
-// eden-kledd: adjustable via "[Kledd] Max descriptors per array" (default 1024 = Eden's value).
-// Idea from John's "Adjustable Descriptor" test commit (MP4 needs at least 128).
-u32 DESCRIPTOR_MAX_COUNT() {
-    return 256U; // eden-kledd v2 golden: locked to Melos's setting, the setting is ignored
+const IR::Block* ConditionalHeader(const IR::Block* body) {
+    const auto predecessors{body->ImmPredecessors()};
+    const auto successors{body->ImmSuccessors()};
+    if (predecessors.size() != 1 || successors.size() != 1) return nullptr;
+    const IR::Block* const header{predecessors[0]};
+    const auto targets{header->ImmSuccessors()};
+    if (targets.size() != 2 || targets[0] != body || targets[1] != successors[0] ||
+        targets[1]->ImmPredecessors().size() != 2 || header->empty() ||
+        header->back().GetOpcode() != IR::Opcode::ConditionRef) {
+        return nullptr;
+    }
+    return header;
 }
 
-u32 DynamicDescriptorSizeShift(const IR::U32& dynamic_offset) {
+std::pair<IR::Value, bool> Condition(IR::Value value) {
+    bool negated{};
+    while (const IR::Inst* inst = value.TryInstRecursive()) {
+        if (inst->GetOpcode() == IR::Opcode::LogicalNot) negated = !negated;
+        else if (inst->GetOpcode() != IR::Opcode::ConditionRef) break;
+        value = inst->Arg(0);
+    }
+    return {value.Resolve(), negated};
+}
+
+IR::Value ResolveConditionalPhi(IR::Value value, const IR::Block* block) {
+    if (!value.Resolve().IsPhi() || !(block = ConditionalHeader(block))) return value;
+    const auto [condition, negated]{Condition(block->back().Arg(0))};
+    boost::container::small_vector<const IR::Block*, 16> visited;
+    while (value.Resolve().IsPhi() && std::ranges::find(visited, block) == visited.end()) {
+        visited.push_back(block);
+        const IR::Inst* const phi{value.InstRecursive()};
+        const auto predecessors{block->ImmPredecessors()};
+        if (predecessors.size() == 1) {
+            block = predecessors[0];
+            continue;
+        }
+        if (predecessors.size() != 2 || phi->NumArgs() != 2) break;
+        const IR::Block* body{predecessors[0]};
+        const IR::Block* header{ConditionalHeader(body)};
+        if (header != predecessors[1]) {
+            body = predecessors[1];
+            header = ConditionalHeader(body);
+            if (header != predecessors[0]) break;
+        }
+        const auto [other_condition, other_negated]{Condition(header->back().Arg(0))};
+        if (condition == other_condition && (phi->PhiBlock(0) == header || phi->PhiBlock(0) == body)) {
+            const IR::Block* const incoming{negated == other_negated ? body : header};
+            value = phi->Arg(phi->PhiBlock(0) == incoming ? 0 : 1);
+        }
+        block = header;
+    }
+    return value;
+}
+
+constexpr u32 DESCRIPTOR_SIZE = 8;
+constexpr u32 DESCRIPTOR_MAX_COUNT = 1024;
+/// A constant buffer's largest size on the hardware: the end of any array of handles in it.
+constexpr u32 MAX_CONST_BUFFER_BYTES = 0x10000;
+
+/// The factor of an array's handle offset `index * factor` (index from the IMul's other operand).
+std::optional<u32> DynamicOffsetFactor(const IR::Inst* inst, IR::U32* index = nullptr) {
+    if (!inst || inst->GetOpcode() != IR::Opcode::IMul32)
+        return std::nullopt;
+    for (size_t arg = 0; arg < 2; ++arg) {
+        const IR::Value factor{inst->Arg(arg)};
+        if (!factor.IsImmediate() || inst->Arg(1 - arg).IsImmediate())
+            continue;
+        if (index)
+            *index = IR::U32{inst->Arg(1 - arg)};
+        return factor.U32();
+    }
+    return std::nullopt;
+}
+
+/// Bytes between the handles of consecutive elements of an array indexed by `dynamic_offset`:
+/// `index << shift` or `index * factor` (structures of handles and other data); otherwise the
+/// size of a handle pair.
+u32 DynamicDescriptorStride(const IR::U32& dynamic_offset) {
     const IR::Inst* const inst = dynamic_offset.InstRecursive();
+    if (const std::optional<u32> factor{DynamicOffsetFactor(inst)}) {
+        // Separate texture and sampler handles are 4 bytes apart; one element must fit the
+        // largest constant buffer.
+        const u32 stride{*factor};
+        return stride >= sizeof(u32) && stride % sizeof(u32) == 0 &&
+                       stride < MAX_CONST_BUFFER_BYTES
+                   ? stride
+                   : DESCRIPTOR_SIZE;
+    }
     if (!inst || inst->GetOpcode() != IR::Opcode::ShiftLeftLogical32)
-        return DESCRIPTOR_SIZE_SHIFT;
+        return DESCRIPTOR_SIZE;
     const IR::Value shift = inst->Arg(1);
     if (!shift.IsImmediate())
-        return DESCRIPTOR_SIZE_SHIFT;
+        return DESCRIPTOR_SIZE;
     const u32 size_shift = shift.U32();
-    return size_shift >= DESCRIPTOR_SIZE_SHIFT && size_shift < 31 ? size_shift : DESCRIPTOR_SIZE_SHIFT;
+    // Separate texture and sampler handles are 4 bytes apart
+    return size_shift >= 2 && size_shift < 31 ? 1U << size_shift : DESCRIPTOR_SIZE;
 }
 
-/// Largest constant buffer span assumed when sizing dynamic descriptor arrays
-u32 MAX_CBUF_SIZE() {
-    return 16 * DESCRIPTOR_MAX_COUNT();
-}
-
-// Descriptor stride fix by Amicuchu (Eden PR #4549), ported behind the
-// "[Kledd] Descriptor stride fix" toggle. With the toggle off, behaviour is unchanged.
-
-/// Splits the dynamic offset of a handle array into an element index and the stride between
-/// handles, when it is an index times a constant (e.g. FindUMsb(light_mask) * 304). Returns an
-/// empty index otherwise.
-std::pair<IR::U32, u32> DynamicDescriptorIndex(const IR::U32& dynamic_offset) {
-    if (true) { // eden-kledd v2 golden: stride fix locked on, the setting is ignored
-        const IR::Inst* const inst{dynamic_offset.TryInstRecursive()};
-        if (inst != nullptr) {
-            switch (inst->GetOpcode()) {
-            case IR::Opcode::ShiftLeftLogical32:
-                if (inst->Arg(1).IsImmediate() && inst->Arg(1).U32() >= 2 &&
-                    inst->Arg(1).U32() <= 15) {
-                    return {IR::U32{inst->Arg(0)}, 1U << inst->Arg(1).U32()};
-                }
-                break;
-            case IR::Opcode::IMul32:
-                for (size_t arg = 0; arg < 2; ++arg) {
-                    const IR::Value factor{inst->Arg(arg)};
-                    // Handles are 32-bit words
-                    if (factor.IsImmediate() && factor.U32() != 0 && factor.U32() % 4 == 0 &&
-                        factor.U32() < MAX_CBUF_SIZE()) {
-                        return {IR::U32{inst->Arg(1 - arg)}, factor.U32()};
-                    }
-                }
-                break;
-            default:
-                break;
-            }
-        }
-    }
-    return {IR::U32{}, 1U << DynamicDescriptorSizeShift(dynamic_offset)};
-}
-
-/// Upper bound (exclusive) of an element index, zero when unknown
-u32 DynamicIndexBound(const IR::U32& index) {
-    const IR::Value value{index.Resolve()};
-    if (value.IsImmediate()) {
-        return value.U32() + 1;
-    }
-    const IR::Inst* const inst{value.TryInstRecursive()};
-    if (inst == nullptr) {
-        return 0;
-    }
-    const auto immediate_arg{[&]() -> std::optional<u32> {
-        for (size_t arg = 0; arg < 2; ++arg) {
-            if (inst->Arg(arg).IsImmediate()) {
-                return inst->Arg(arg).U32();
-            }
-        }
-        return std::nullopt;
-    }};
-    switch (inst->GetOpcode()) {
-    case IR::Opcode::FindUMsb32:
-    case IR::Opcode::FindSMsb32:
-        // Bit positions, or -1 that the array clamp turns into the last element
-        return 32;
-    case IR::Opcode::BitwiseAnd32:
-    case IR::Opcode::UMin32:
-        if (const auto limit{immediate_arg()}; limit && *limit < MAX_CBUF_SIZE()) {
-            return *limit + 1;
-        }
-        return 0;
-    default:
-        return 0;
-    }
+/// The element index of an array access: the IMul's other operand for `index * stride`, else the
+/// offset shifted right (the stride is then a power of two).
+IR::U32 DynamicDescriptorIndex(IR::IREmitter& ir, const IR::U32& dynamic_offset, u32 stride) {
+    IR::U32 index;
+    if (DynamicOffsetFactor(dynamic_offset.InstRecursive(), &index) == stride)
+        return index;
+    ASSERT(std::has_single_bit(stride));
+    return ir.ShiftRightLogical(dynamic_offset, ir.Imm32(u32(std::countr_zero(stride))));
 }
 
 u32 DynamicDescriptorCount(u32 base_offset, u32 stride, u32 max_descriptors) {
     auto const descriptor_limit = (std::max)(1U, max_descriptors);
-    auto const max_cbuf_bytes = 16 * descriptor_limit;
-    if (stride == 0 || stride >= max_cbuf_bytes || base_offset >= max_cbuf_bytes)
+    // The handles fit between the array's start and the end of the largest constant buffer (the
+    // bound one's size is known at the draw, which clamps to it); the descriptor limit caps the
+    // count, not where the array may start.
+    auto const max_cbuf_bytes = MAX_CONST_BUFFER_BYTES;
+    if (base_offset >= max_cbuf_bytes)
         return 1;
     auto const available = max_cbuf_bytes - base_offset;
     if (available < DESCRIPTOR_SIZE)
         return 1;
     auto const available_count = 1U + (available - DESCRIPTOR_SIZE) / stride;
     return std::min(descriptor_limit, available_count);
+}
+
+struct UniformIndex {
+    u32 cbuf_index;
+    u32 cbuf_offset;
+    u32 shift;
+};
+
+/// Matches a dynamic handle offset that is a constant buffer value, optionally shifted left
+std::optional<UniformIndex> TrackUniformIndex(const IR::U32& dynamic_offset) {
+    if (dynamic_offset.IsImmediate()) {
+        return std::nullopt;
+    }
+    const IR::Inst* inst = dynamic_offset.InstRecursive();
+    u32 shift = 0;
+    if (inst->GetOpcode() == IR::Opcode::ShiftLeftLogical32) {
+        if (!inst->Arg(1).IsImmediate() || inst->Arg(0).IsImmediate()) {
+            return std::nullopt;
+        }
+        shift = inst->Arg(1).U32();
+        inst = inst->Arg(0).InstRecursive();
+    }
+    if (inst->GetOpcode() != IR::Opcode::GetCbufU32 || !inst->Arg(0).IsImmediate() ||
+        !inst->Arg(1).IsImmediate() || shift >= 32) {
+        return std::nullopt;
+    }
+    return UniformIndex{
+        .cbuf_index = inst->Arg(0).U32(),
+        .cbuf_offset = inst->Arg(1).U32(),
+        .shift = shift,
+    };
 }
 
 u32 SaturatingSub(u32 lhs, u32 rhs) {
@@ -148,9 +196,16 @@ template <typename T>
     });
 }
 
+/// How many textures a stage's descriptor set may bind: sampled images, and samplers too (each
+/// texture is a combined image sampler).
+u32 SampledTextureLimit(const HostTranslateInfo& host_info) {
+    return (std::max)(1U, (std::min)({host_info.max_per_stage_descriptor_sampled_images,
+                                      host_info.max_descriptor_set_sampled_images,
+                                      host_info.max_per_stage_descriptor_samplers}));
+}
+
 u32 DynamicSampledTextureCap(const Info& info, const HostTranslateInfo& host_info, u32 dynamic_arrays) {
-    auto const sampled_limit = (std::max)(1U, std::min(host_info.max_per_stage_descriptor_sampled_images,
-                                                       host_info.max_descriptor_set_sampled_images));
+    auto const sampled_limit = SampledTextureLimit(host_info);
     auto const resource_limit = (std::max)(1U, host_info.max_per_stage_resources);
     if (dynamic_arrays > 0) {
         auto const sampled_static_count = StaticDescriptorCount(info.texture_buffer_descriptors) + StaticDescriptorCount(info.texture_descriptors);
@@ -165,7 +220,7 @@ u32 DynamicSampledTextureCap(const Info& info, const HostTranslateInfo& host_inf
         auto const resource_cap = resource_budget / dynamic_arrays;
         return (std::max)(1U, (std::min)(sampled_cap, resource_cap));
     }
-    return (std::min)({DESCRIPTOR_MAX_COUNT(), sampled_limit, resource_limit});
+    return (std::min)({DESCRIPTOR_MAX_COUNT, sampled_limit, resource_limit});
 }
 
 IR::Opcode IndexedInstruction(const IR::Inst& inst) {
@@ -346,54 +401,68 @@ static inline u32 ReadCbufCached(Environment& env, u32 index, u32 offset) {
     return v;
 }
 
+static inline bool IsAttributeHandle(const ConstBufferAddr& cbuf) {
+    return cbuf.index == ATTRIBUTE_HANDLE_CBUF_INDEX;
+}
+
 static inline u32 GetTextureHandleCached(Environment& env, const ConstBufferAddr& cbuf) {
     // Must all be uniquely different variables
     // If has secondary, then it will be cbuf.secondary_{index|offset}, else its 0.
     // So we can just hand it out the raw variable without using sec_idx or sec_off
     // because comparing 0 against 0 will yield true.
-    const HandleKey hk{cbuf.index, cbuf.offset, cbuf.shift_left, cbuf.secondary_index, cbuf.secondary_offset, cbuf.secondary_shift_left, cbuf.count, cbuf.has_secondary};
+    const HandleKey hk{cbuf.index, cbuf.offset, cbuf.shift_left, cbuf.secondary_index, cbuf.secondary_offset, cbuf.secondary_shift_left, cbuf.count, cbuf.has_secondary, cbuf.mask, cbuf.secondary_mask};
     if (auto it = env.handle_cache.find(hk); it != env.handle_cache.end())
         return it->second;
-    const u32 sec_idx = cbuf.has_secondary ? cbuf.secondary_index  : cbuf.index;
-    const u32 sec_off = cbuf.has_secondary ? cbuf.secondary_offset : cbuf.offset;
-    const u32 lhs = ReadCbufCached(env, cbuf.index, cbuf.offset) << cbuf.shift_left;
-    const u32 rhs = ReadCbufCached(env, sec_idx, sec_off) << cbuf.secondary_shift_left;
-    const u32 handle = lhs | rhs;
+    u32 handle = (ReadCbufCached(env, cbuf.index, cbuf.offset) << cbuf.shift_left) & cbuf.mask;
+    if (cbuf.has_secondary) {
+        handle |= (ReadCbufCached(env, cbuf.secondary_index, cbuf.secondary_offset)
+                   << cbuf.secondary_shift_left) &
+                  cbuf.secondary_mask;
+    }
     env.handle_cache.emplace(hk, handle);
     return handle;
 }
 
 // Cached variants of existing helpers
 static inline TextureType ReadTextureTypeCached(Environment& env, const ConstBufferAddr& cbuf) {
+    if (IsAttributeHandle(cbuf)) {
+        return TextureType::Color2D;
+    }
     return env.ReadTextureType(GetTextureHandleCached(env, cbuf));
 }
 static inline TexturePixelFormat ReadTexturePixelFormatCached(Environment& env,
                                                                 const ConstBufferAddr& cbuf) {
+    if (IsAttributeHandle(cbuf)) {
+        return TexturePixelFormat::A8B8G8R8_UNORM;
+    }
     return env.ReadTexturePixelFormat(GetTextureHandleCached(env, cbuf));
 }
 static inline bool IsTexturePixelFormatIntegerCached(Environment& env,
                                                         const ConstBufferAddr& cbuf) {
+    if (IsAttributeHandle(cbuf)) {
+        return false;
+    }
     return env.IsTexturePixelFormatInteger(GetTextureHandleCached(env, cbuf));
 }
 
 
-std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info);
-static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Environment& env, const HostTranslateInfo& host_info) {
-    if (const IR::Inst* key = v.InstRecursive()) {
+std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
+static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
+    if (const IR::Inst* key = v.TryInstRecursive()) {
         if (auto it = env.track_cache.find(key); it != env.track_cache.end()) return it->second;
-        auto found = Track(v, env, host_info);
+        auto found = Track(v, env, host_info, block);
         if (found) env.track_cache.emplace(key, *found);
         return found;
     }
-    return Track(v, env, host_info);
+    return Track(v, env, host_info, block);
 }
 
-std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info);
+std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block);
 
-std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info) {
-    return IR::BreadthFirstSearch(value, [&env, &host_info](const IR::Inst* inst) {
-        return TryGetConstBuffer(inst, env, host_info);
-    });
+std::optional<ConstBufferAddr> Track(const IR::Value& value, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
+    return IR::BreadthFirstSearch(value, [&env, &host_info, block](const IR::Inst* inst) {
+        return TryGetConstBuffer(inst, env, host_info, block);
+    }, [&](IR::Value operand) { return ResolveConditionalPhi(operand, block); });
 }
 
 std::optional<u32> TryGetConstant(IR::Value& value, Environment& env) {
@@ -417,23 +486,35 @@ std::optional<u32> TryGetConstant(IR::Value& value, Environment& env) {
     return ReadCbufCached(env, index_number, offset_number);
 }
 
-std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info) {
+std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environment& env, const HostTranslateInfo& host_info, const IR::Block* block) {
     switch (inst->GetOpcode()) {
     default:
         return std::nullopt;
     case IR::Opcode::BitwiseOr32: {
-        std::optional lhs{TrackCached(inst->Arg(0), env, host_info)};
-        std::optional rhs{TrackCached(inst->Arg(1), env, host_info)};
+        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
+        std::optional rhs{TrackCached(inst->Arg(1), env, host_info, block)};
         if (!lhs || !rhs) {
             return std::nullopt;
         }
         if (lhs->has_secondary || rhs->has_secondary) {
             return std::nullopt;
         }
-        if (lhs->count > 1 || rhs->count > 1) {
+        if (lhs->count > 1 && rhs->count > 1) {
             return std::nullopt;
         }
-        if (lhs->shift_left > 0 || lhs->index > rhs->index || lhs->offset > rhs->offset) {
+        if (rhs->has_index_cbuf || lhs->has_index_cbuf) {
+            if (rhs->has_index_cbuf && lhs->has_index_cbuf) {
+                return std::nullopt;
+            }
+            if (rhs->has_index_cbuf) {
+                std::swap(lhs, rhs);
+            }
+        } else if (rhs->count > 1) {
+            // An indexed handle array combined with a single handle (e.g. texture indices with
+            // a shared sampler), only the primary handle is indexed
+            std::swap(lhs, rhs);
+        } else if (lhs->count == 1 &&
+                   (lhs->shift_left > 0 || lhs->index > rhs->index || lhs->offset > rhs->offset)) {
             std::swap(lhs, rhs);
         }
         return ConstBufferAddr{
@@ -443,9 +524,16 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
             .secondary_index = rhs->index,
             .secondary_offset = rhs->offset,
             .secondary_shift_left = rhs->shift_left,
-            .dynamic_offset = {},
-            .count = 1,
+            .dynamic_offset = lhs->dynamic_offset,
+            .count = lhs->count,
+            .table_count = lhs->table_count,
             .has_secondary = true,
+            .has_index_cbuf = lhs->has_index_cbuf,
+            .index_cbuf_index = lhs->index_cbuf_index,
+            .index_cbuf_offset = lhs->index_cbuf_offset,
+            .index_shift = lhs->index_shift,
+            .mask = lhs->mask,
+            .secondary_mask = rhs->mask,
         };
     }
     case IR::Opcode::ShiftLeftLogical32: {
@@ -453,9 +541,11 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         if (!shift.IsImmediate()) {
             return std::nullopt;
         }
-        std::optional lhs{TrackCached(inst->Arg(0), env, host_info)};
+        std::optional lhs{TrackCached(inst->Arg(0), env, host_info, block)};
         if (lhs) {
             lhs->shift_left = shift.U32();
+            // A mask applied before the shift moves with the value
+            lhs->mask <<= shift.U32();
         }
         return lhs;
     }
@@ -481,9 +571,9 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
                 return std::nullopt;
             } while (false);
         }
-        std::optional lhs{TrackCached(op1, env, host_info)};
+        std::optional lhs{TrackCached(op1, env, host_info, block)};
         if (lhs) {
-            lhs->shift_left = static_cast<u32>(std::countr_zero(op2.U32()));
+            lhs->mask &= op2.U32();
         }
         return lhs;
         break;
@@ -513,12 +603,12 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         };
     }
     IR::Inst* const offset_inst{offset.InstRecursive()};
-    if (offset_inst->GetOpcode() != IR::Opcode::IAdd32) {
-        return std::nullopt;
-    }
     u32 base_offset{};
     IR::U32 dynamic_offset;
-    if (offset_inst->Arg(0).IsImmediate()) {
+    if (offset_inst->GetOpcode() != IR::Opcode::IAdd32) {
+        // The handle array starts at the beginning of the constant buffer
+        dynamic_offset = IR::U32{offset};
+    } else if (offset_inst->Arg(0).IsImmediate()) {
         base_offset = offset_inst->Arg(0).U32();
         dynamic_offset = IR::U32{offset_inst->Arg(1)};
     } else if (offset_inst->Arg(1).IsImmediate()) {
@@ -527,9 +617,9 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
     } else {
         return std::nullopt;
     }
-    auto const stride = DynamicDescriptorIndex(dynamic_offset).second;
-    auto const sampled_limit = (std::max)(1U, (std::min)(host_info.max_per_stage_descriptor_sampled_images,
-                                                         host_info.max_descriptor_set_sampled_images));
+    auto const stride = DynamicDescriptorStride(dynamic_offset);
+    const std::optional<UniformIndex> uniform_index{TrackUniformIndex(dynamic_offset)};
+    auto const sampled_limit = SampledTextureLimit(host_info);
     auto const resource_limit = (std::max)(1U, host_info.max_per_stage_resources);
     return ConstBufferAddr{
         .index = index.U32(),
@@ -539,20 +629,53 @@ std::optional<ConstBufferAddr> TryGetConstBuffer(const IR::Inst* inst, Environme
         .secondary_offset = 0,
         .secondary_shift_left = 0,
         .dynamic_offset = dynamic_offset,
-        .count = DynamicDescriptorCount(base_offset, stride, (std::min)({DESCRIPTOR_MAX_COUNT(), sampled_limit, resource_limit})),
+        .count = DynamicDescriptorCount(base_offset, stride, (std::min)({DESCRIPTOR_MAX_COUNT, sampled_limit, resource_limit})),
+        .table_count = DynamicDescriptorCount(base_offset, stride, DESCRIPTOR_MAX_COUNT),
         .has_secondary = false,
+        .has_index_cbuf = uniform_index.has_value(),
+        .index_cbuf_index = uniform_index ? uniform_index->cbuf_index : 0,
+        .index_cbuf_offset = uniform_index ? uniform_index->cbuf_offset : 0,
+        .index_shift = uniform_index ? uniform_index->shift : 0,
     };
+}
+
+bool IsAttributeSourcedHandle(const IR::Value& handle) {
+    if (handle.IsImmediate()) {
+        return false;
+    }
+    const IR::Inst* inst{handle.InstRecursive()};
+    if (inst->GetOpcode() == IR::Opcode::BitCastU32F32 && !inst->Arg(0).IsImmediate()) {
+        inst = inst->Arg(0).InstRecursive();
+    }
+    return inst->GetOpcode() == IR::Opcode::GetAttribute ||
+           inst->GetOpcode() == IR::Opcode::GetAttributeU32;
 }
 
 TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const HostTranslateInfo& host_info) {
     ConstBufferAddr addr;
     if (IsBindless(inst)) {
-        const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info)};
+        const std::optional<ConstBufferAddr> track_addr{TrackCached(inst.Arg(0), env, host_info, block)};
 
-        if (!track_addr) {
-            throw NotImplementedException("Failed to track bindless texture constant buffer");
-        } else {
+        if (track_addr) {
             addr = *track_addr;
+        } else if (host_info.support_attribute_texture_handle &&
+                   IsAttributeSourcedHandle(inst.Arg(0))) {
+            // The handle travels with the vertices (sprite batches pick the texture per quad), so
+            // there is no constant buffer to read it from. The host binds the handle of each run
+            // of vertices that share one.
+            addr = ConstBufferAddr{
+                .index = ATTRIBUTE_HANDLE_CBUF_INDEX,
+                .offset = 0,
+                .shift_left = 0,
+                .secondary_index = 0,
+                .secondary_offset = 0,
+                .secondary_shift_left = 0,
+                .dynamic_offset = {},
+                .count = 1,
+                .has_secondary = false,
+            };
+        } else {
+            throw NotImplementedException("Failed to track bindless texture constant buffer");
         }
     } else {
         addr = ConstBufferAddr{
@@ -575,12 +698,13 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
 }
 
 u32 GetTextureHandle(Environment& env, const ConstBufferAddr& cbuf) {
-    const u32 secondary_index{cbuf.has_secondary ? cbuf.secondary_index : cbuf.index};
-    const u32 secondary_offset{cbuf.has_secondary ? cbuf.secondary_offset : cbuf.offset};
-    const u32 lhs_raw{env.ReadCbufValue(cbuf.index, cbuf.offset) << cbuf.shift_left};
-    const u32 rhs_raw{env.ReadCbufValue(secondary_index, secondary_offset)
-                      << cbuf.secondary_shift_left};
-    return lhs_raw | rhs_raw;
+    u32 handle{(env.ReadCbufValue(cbuf.index, cbuf.offset) << cbuf.shift_left) & cbuf.mask};
+    if (cbuf.has_secondary) {
+        handle |= (env.ReadCbufValue(cbuf.secondary_index, cbuf.secondary_offset)
+                   << cbuf.secondary_shift_left) &
+                  cbuf.secondary_mask;
+    }
+    return handle;
 }
 
 [[maybe_unused]] TextureType ReadTextureType(Environment& env, const ConstBufferAddr& cbuf) {
@@ -614,7 +738,8 @@ public:
                    desc.secondary_cbuf_offset == existing.secondary_cbuf_offset &&
                    desc.secondary_shift_left == existing.secondary_shift_left &&
                    desc.count == existing.count && desc.stride == existing.stride &&
-                   desc.has_secondary == existing.has_secondary;
+                   desc.has_secondary == existing.has_secondary && desc.mask == existing.mask &&
+                   desc.secondary_mask == existing.secondary_mask;
         });
     }
 
@@ -640,7 +765,13 @@ public:
                    desc.secondary_cbuf_index == existing.secondary_cbuf_index &&
                    desc.secondary_cbuf_offset == existing.secondary_cbuf_offset &&
                    desc.secondary_shift_left == existing.secondary_shift_left &&
-                   desc.count == existing.count && desc.stride == existing.stride;
+                   desc.count == existing.count && desc.stride == existing.stride &&
+                   desc.has_index_cbuf == existing.has_index_cbuf &&
+                   desc.index_cbuf_index == existing.index_cbuf_index &&
+                   desc.index_cbuf_offset == existing.index_cbuf_offset &&
+                   desc.index_shift == existing.index_shift && desc.mask == existing.mask &&
+                   desc.secondary_mask == existing.secondary_mask &&
+                   desc.table_count == existing.table_count;
         })};
         // TODO: Read this from TIC
         texture_descriptors[index].is_multisample |= desc.is_multisample;
@@ -749,6 +880,7 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
     env.track_cache.clear();
     TextureInstVector to_replace;
     for (IR::Block* const block : program.post_order_blocks) {
+        env.track_cache.clear();
         for (IR::Inst& inst : block->Instructions()) {
             if (!IsTextureInstruction(inst)) {
                 continue;
@@ -826,17 +958,12 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
             break;
         }
         u32 index;
-        u32 stride = DESCRIPTOR_SIZE;
-        IR::U32 array_index;
+        const u32 stride = cbuf.count > 1 || cbuf.table_count > 1
+                               ? DynamicDescriptorStride(cbuf.dynamic_offset)
+                               : DESCRIPTOR_SIZE;
         u32 count = cbuf.count;
-        if (count > 1) {
-            std::tie(array_index, stride) = DynamicDescriptorIndex(cbuf.dynamic_offset);
-            if (!array_index.IsEmpty()) {
-                if (const u32 bound{DynamicIndexBound(array_index)}; bound != 0) {
-                    count = (std::min)(count, bound);
-                }
-            }
-        }
+        // A texture array's size in the GPU texture table (TextureDescriptor::table_count).
+        u32 table_count = 0;
         switch (inst->GetOpcode()) {
         case IR::Opcode::ImageRead:
         case IR::Opcode::ImageAtomicIAdd32:
@@ -895,9 +1022,13 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .secondary_shift_left = cbuf.secondary_shift_left,
                     .count = count,
                     .stride = stride,
+                    .mask = cbuf.mask,
+                    .secondary_mask = cbuf.secondary_mask,
                 });
             } else {
-                count = std::min(count, sampled_dynamic_cap);
+                // A uniform index is resolved when drawing, so a single descriptor is enough
+                count = cbuf.has_index_cbuf ? 1 : std::min(count, sampled_dynamic_cap);
+                table_count = cbuf.has_index_cbuf || cbuf.has_secondary ? 0 : cbuf.table_count;
                 const bool is_integer{is_texture_pixel_format_integer(cbuf)};
                 index = descriptors.Add(TextureDescriptor{
                     .type = flags.type,
@@ -913,6 +1044,13 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
                     .secondary_shift_left = cbuf.secondary_shift_left,
                     .count = count,
                     .stride = stride,
+                    .has_index_cbuf = cbuf.has_index_cbuf,
+                    .index_cbuf_index = cbuf.index_cbuf_index,
+                    .index_cbuf_offset = cbuf.index_cbuf_offset,
+                    .index_shift = cbuf.index_shift,
+                    .mask = cbuf.mask,
+                    .secondary_mask = cbuf.secondary_mask,
+                    .table_count = table_count,
                 });
                 flags.is_integer.Assign(is_integer ? 1 : 0);
             }
@@ -921,16 +1059,14 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
         flags.descriptor_index.Assign(index);
         inst->SetFlags(flags);
 
-        if (count > 1) {
+        // The index within the largest size the array can take (its table size if it gets one:
+        // the emitter clamps an array of descriptors to its own).
+        const u32 index_count{(std::max)(count, table_count)};
+        if (index_count > 1) {
             const auto insert_point{IR::Block::InstructionList::s_iterator_to(*inst)};
             IR::IREmitter ir{*texture_inst.block, insert_point};
-            IR::U32 element{array_index};
-            if (element.IsEmpty()) {
-                element = IR::U32{ir.ShiftRightLogical(
-                    cbuf.dynamic_offset,
-                    ir.Imm32(static_cast<u32>(std::countr_zero(stride))))};
-            }
-            inst->SetArg(0, ir.UMin(element, ir.Imm32(count - 1)));
+            const IR::U32 element{DynamicDescriptorIndex(ir, cbuf.dynamic_offset, stride)};
+            inst->SetArg(0, ir.UMin(element, ir.Imm32(index_count - 1)));
         } else {
             inst->SetArg(0, IR::Value{});
         }

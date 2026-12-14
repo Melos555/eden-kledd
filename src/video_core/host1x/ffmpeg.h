@@ -7,6 +7,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <vector>
@@ -80,27 +81,32 @@ public:
     }
 
     AVPixelFormat GetPixelFormat() const {
-        return static_cast<AVPixelFormat>(m_frame->format);
+        return GetSoftwareFormat();
     }
 
     int GetStride(int plane) const {
-        return m_frame->linesize[plane];
+        const auto* frame = SoftwareFrame();
+        return frame ? frame->linesize[plane] : 0;
     }
 
     int* GetStrides() const {
-        return m_frame->linesize;
+        auto* frame = SoftwareFrame();
+        return frame ? frame->linesize : nullptr;
     }
 
     u8* GetData(int plane) const {
-        return m_frame->data[plane];
+        auto* frame = SoftwareFrame();
+        return frame ? frame->data[plane] : nullptr;
     }
 
     const u8* GetPlane(int plane) const {
-        return m_frame->data[plane];
+        const auto* frame = SoftwareFrame();
+        return frame ? frame->data[plane] : nullptr;
     }
 
     u8** GetPlanes() const {
-        return m_frame->data;
+        auto* frame = SoftwareFrame();
+        return frame ? frame->data : nullptr;
     }
 
     void SetFormat(int format) {
@@ -122,9 +128,19 @@ public:
     AVFrame* GetFrame() const {
         return m_frame;
     }
+    bool EnsureSoftwareFrame() const;
+    AVFrame* GetDrmFrame() const;
+    static u64 CpuDownloadCount();
 
 private:
+    AVPixelFormat GetSoftwareFormat() const;
+    AVFrame* SoftwareFrame() const;
     AVFrame* m_frame{};
+    mutable AVFrame* m_software_frame{};
+    mutable AVFrame* m_drm_frame{};
+    mutable bool m_download_failed{};
+    mutable bool m_drm_attempted{};
+    mutable std::mutex m_frame_mutex;
 };
 
 // Wraps an AVCodec, a type containing information about a codec.
@@ -165,6 +181,7 @@ public:
 
 private:
     bool InitializeWithType(AVHWDeviceType type);
+    bool InitializeWithRendererVulkan(const Decoder& decoder);
 
     AVBufferRef* m_gpu_decoder{};
 };

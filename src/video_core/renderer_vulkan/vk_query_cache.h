@@ -48,6 +48,9 @@ public:
 
     void ResumeHostConditionalRendering();
 
+    /// A host conditional rendering condition is set: commands may be skipped on the GPU.
+    [[nodiscard]] bool IsHostConditionalRenderingSet() const;
+
     bool HostConditionalRenderingCompareValue(VideoCommon::LookupData object_1, bool qc_dirty);
 
     bool HostConditionalRenderingCompareValues(VideoCommon::LookupData object_1,

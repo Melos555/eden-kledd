@@ -62,7 +62,7 @@ public:
 
     // Resume after the last inspected item without changing its usage tick: the cursor
     // advances before the callback so the callback may destroy the current item, and the
-    // sweep continues next call instead of re-scanning. (John's Unified-GC branch.)
+    // sweep continues next call instead of re-scanning.
     template <typename Func>
     void ForEachItemBelowResumable(TickType tick, Func&& func) {
         Item* iterator = next_gc_item ? next_gc_item : first_item;

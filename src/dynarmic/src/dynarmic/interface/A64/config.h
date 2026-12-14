@@ -122,6 +122,10 @@ struct UserCallbacks {
     virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
     virtual void InstructionSynchronizationBarrierRaised() {}
 
+    // Called after the x64 backend compiles a block, with its location descriptor (Jit::CompileBlock
+    // takes the same value).
+    virtual void BlockCompiled(std::uint64_t /*location*/) {}
+
     // Timing-related callbacks
     // ticks ticks have passed
     virtual void AddTicks(std::uint64_t ticks) = 0;

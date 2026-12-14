@@ -224,6 +224,12 @@ const CPUCaps g_cpu_caps = [] {
             caps.tsc_frequency = X64::EstimateRDTSCFrequency();
         }
     }
+    // CPUs without leaf 0x15 (AMD's report 0x10 or 0x0D), or with a zero crystal frequency in it,
+    // still have an invariant TSC: estimate its rate too, or the wall clock falls back to the
+    // OS clock for every guest timer read.
+    if (caps.invariant_tsc && caps.tsc_frequency == 0) {
+        caps.tsc_frequency = X64::EstimateRDTSCFrequency();
+    }
 
     if (max_std_fn >= 0x16) {
         __cpuid(cpu_id, 0x16);

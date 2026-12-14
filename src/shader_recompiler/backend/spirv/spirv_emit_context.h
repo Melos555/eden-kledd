@@ -43,7 +43,23 @@ struct TextureDefinition {
     u32 count;
     bool is_multisample;
     bool is_integer;
+    /// First read feedback slot of an array's elements (Info::uses_read_feedback).
+    u32 feedback_base;
+    /// Push constant limit slot of an array (TEXTURE_ARRAY_LIMITS_OFFSET), or NO_LIMIT_SLOT.
+    u32 limit_slot;
+    /// TextureDescriptor::gpu_table: read through the GPU texture table (no `id`); where its
+    /// handles are.
+    bool gpu_table = false;
+    u32 table_kind = 0;
+    u32 cbuf_index = 0;
+    u32 cbuf_offset = 0;
+    u32 stride = 0;
+    u32 mask = 0;
+    /// An array of descriptors smaller than its table size (TextureDescriptor::table_count): the
+    /// IR clamps indices to the table size, the access to `count`.
+    bool clamp_to_count = false;
 };
+constexpr u32 NO_LIMIT_SLOT = ~0U;
 
 struct TextureBufferDefinition {
     Id id;
@@ -303,10 +319,48 @@ public:
     u32 rescaling_textures_member_index{};
     u32 rescaling_images_member_index{};
     u32 rescaling_downfactor_member_index{};
+    /// Texture array limits in the rescaling push constant block: member and slots it covers.
+    u32 texture_array_limits_member_index{};
+    u32 texture_array_limits_end{};
+    /// Set of the stage's descriptors (Bindings::descriptor_set; the texture table has its own).
+    u32 descriptor_set{};
     u32 texture_rescaling_index{};
     u32 image_rescaling_index{};
 
     Id render_area_push_constant{};
+
+    /// GPU texture table (TextureDescriptor::gpu_table): its image arrays by kind, sampler array
+    /// and slot map, and the push constant member with the draw's slot map version.
+    bool uses_texture_table{};
+    /// The fixed-function point size is scaled by the resolution down factor (rescaling input).
+    bool uses_fixed_point_size_rescaling{};
+    /// Single 2D textures may be bound as part of a larger image (UsesSurfaceLogical): their
+    /// bits and logical sizes are push constant members.
+    bool uses_surface_logical{};
+    u32 surface_logical_bits_member_index{};
+    u32 surface_logical_extents_member_index{};
+    std::array<bool, NUM_TEXTURE_TABLE_KINDS> texture_table_kinds{};
+    std::array<Id, NUM_TEXTURE_TABLE_KINDS> texture_table_images{};
+    std::array<Id, NUM_TEXTURE_TABLE_KINDS> texture_table_image_pointers{};
+    Id texture_table_samplers{};
+    Id texture_table_sampler_type{};
+    Id texture_table_sampler_pointer{};
+    Id texture_table_map{};
+    Id texture_table_map_pointer{};
+    u32 texture_table_map_member_index{};
+
+    /// Info::uses_read_feedback: the slots buffer and a pointer to one of its words.
+    Id read_feedback{};
+    Id read_feedback_pointer{};
+
+    /// Decorates an array type's ArrayStride once. Equal types are one id (the module reuses
+    /// them), and SPIR-V allows a single ArrayStride per type.
+    void DecorateArrayStride(Id array_type, u32 stride);
+    /// Decorates a one-member buffer struct (Block, member offset 0) once, for the same reason.
+    /// Returns false when the type was already decorated (it is another buffer's type).
+    bool DecorateBufferBlock(Id struct_type);
+    ::Common::unordered_set<u32> array_stride_types;
+    ::Common::unordered_set<u32> buffer_block_types;
     u32 render_are_member_index{};
 
     Id local_memory{};
@@ -390,8 +444,10 @@ private:
     void DefineStorageBuffers(const Info& info, u32& binding);
     void DefineTextureBuffers(const Info& info, u32& binding);
     void DefineImageBuffers(const Info& info, u32& binding);
-    void DefineTextures(const Info& info, u32& binding, u32& scaling_index);
+    void DefineTextures(const Info& info, u32& binding, u32& scaling_index, u32& limit_slot);
     void DefineImages(const Info& info, u32& binding, u32& scaling_index);
+    void DefineReadFeedback(const Info& info, u32& binding);
+    void DefineTextureTable();
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
     void DefineGlobalMemoryFunctions(const Info& info);

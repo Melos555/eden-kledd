@@ -24,7 +24,8 @@ ImageViewBase::ImageViewBase(const ImageViewInfo& info, const ImageInfo& image_i
           .width = (std::max)(image_info.size.width >> range.base.level, 1u),
           .height = (std::max)(image_info.size.height >> range.base.level, 1u),
           .depth = (std::max)(image_info.size.depth >> range.base.level, 1u),
-      } {
+      },
+      logical_size{info.logical_size} {
     ASSERT_MSG(VideoCore::Surface::IsViewCompatible(image_info.format, info.format, false, true),
                "Image view format {} is incompatible with image format {}", info.format,
                image_info.format);

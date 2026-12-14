@@ -89,6 +89,16 @@ public:
         return ssa_reg_values[RegIndex(reg)];
     }
 
+    /// SSA construction's other per-block variables (predicates, flags, indirect branch target),
+    /// by an index the pass assigns.
+    static constexpr size_t NUM_SSA_OTHER_VALUES = 12;
+    void SetSsaOtherValue(size_t index, const Value& value) noexcept {
+        ssa_other_values[index] = value;
+    }
+    const Value& SsaOtherValue(size_t index) const noexcept {
+        return ssa_other_values[index];
+    }
+
     void SsaSeal() noexcept {
         is_ssa_sealed = true;
     }
@@ -182,6 +192,7 @@ private:
 
     /// Intrusively store the value of a register in the block.
     std::array<Value, NUM_REGS> ssa_reg_values;
+    std::array<Value, NUM_SSA_OTHER_VALUES> ssa_other_values;
     /// Intrusively store if the block is sealed in the SSA pass.
     bool is_ssa_sealed{false};
 

@@ -3222,6 +3222,14 @@ private:
      * @param parameters Arguments to the method call
      */
     void CallMacroMethod(Core::System& system, u32 method, const std::vector<u32>& parameters);
+public:
+    /// Whether the macro called at this method is NVN's shader binding macro (HLE_BindShader:
+    /// parameters stage, shader id, offset, ...), once it ran.
+    [[nodiscard]] bool IsBindShaderMacro(u32 method) const {
+        const u32 entry = ((method - 0xE00) >> 1) % static_cast<u32>(macro_positions.size());
+        return macro_engine.CachedHash(macro_positions[entry]) == 0xEB29B2A09AA06D38ULL;
+    }
+private:
 
     /// Handles writes to the macro uploading register.
     void ProcessMacroUpload(u32 data);

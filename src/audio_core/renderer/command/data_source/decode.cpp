@@ -7,6 +7,7 @@
 #include <array>
 #include <vector>
 
+#include "audio_core/common/audio_diag.h"
 #include "audio_core/renderer/command/data_source/decode.h"
 #include "audio_core/renderer/command/resample/resample.h"
 #include "common/fixed_point.h"
@@ -249,6 +250,7 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
     auto played_sample_count{voice_state.played_sample_count};
 
     bool is_buffer_starved{false};
+    bool ended_stream{false};
     u32 offset{voice_state.offset};
 
     auto output_buffer = args.output;
@@ -279,6 +281,10 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
 
             if (!voice_state.wave_buffer_valid[wavebuffer_index]) {
                 is_buffer_starved = true;
+                // Only count the moment a voice runs out, not every render while it stays empty.
+                if (Diag::Enabled() && samples_read > 0) {
+                    Diag::OnVoiceDry(ended_stream, samples_to_read - samples_read);
+                }
                 break;
             }
 
@@ -351,8 +357,11 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
                 voice_state.loop_count++;
                 if (wavebuffer.loop_count >= 0 &&
                     (voice_state.loop_count > wavebuffer.loop_count || samples_decoded == 0)) {
+                    ended_stream = wavebuffer.stream_ended;
                     EndWaveBuffer(voice_state, wavebuffer, wavebuffer_index, played_sample_count,
                                   wavebuffers_consumed);
+                } else if (Diag::Enabled()) {
+                    Diag::OnLoop(wavebuffer.loop_count < 0, end_offset - start_offset);
                 }
 
                 if (samples_decoded == 0) {
@@ -364,6 +373,7 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
                     played_sample_count = 0;
                 }
             } else {
+                ended_stream = wavebuffer.stream_ended;
                 EndWaveBuffer(voice_state, wavebuffer, wavebuffer_index, played_sample_count,
                               wavebuffers_consumed);
             }

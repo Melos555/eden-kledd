@@ -7,12 +7,15 @@
 
 #include <bit>
 #include <chrono>
+#include <map>
+#include <mutex>
 #include <cstdlib>
 #include <cstring>
 
-#include <fmt/ranges.h>
+#include <format>
 #include "common/assert.h"
 #include "common/logging.h"
+#include "common/watchdog.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_event.h"
@@ -20,10 +23,70 @@
 #include "core/hle/service/nvdrv/core/syncpoint_manager.h"
 #include "core/hle/service/nvdrv/devices/ioctl_serialization.h"
 #include "core/hle/service/nvdrv/devices/nvhost_ctrl.h"
+#include "video_core/frame_diag.h"
 #include "video_core/gpu.h"
 #include "video_core/host1x/host1x.h"
 
 namespace Service::Nvidia::Devices {
+
+namespace {
+/// Guest syncpoint waits that block on the host, for the stall watchdog's log.
+class BlockingWaits {
+public:
+    static u64 Begin(Tegra::Host1x::SyncpointManager& manager, u32 id, u32 target) {
+        State& state = Get();
+        std::scoped_lock lock{state.mutex};
+        const u64 wait = state.next++;
+        state.waits.emplace(wait, Wait{&manager, id, target, std::chrono::steady_clock::now()});
+        return wait;
+    }
+
+    static void End(u64 wait) {
+        State& state = Get();
+        std::scoped_lock lock{state.mutex};
+        state.waits.erase(wait);
+    }
+
+private:
+    struct Wait {
+        Tegra::Host1x::SyncpointManager* manager;
+        u32 id;
+        u32 target;
+        std::chrono::steady_clock::time_point start;
+    };
+    struct State {
+        std::mutex mutex;
+        std::map<u64, Wait> waits;
+        u64 next = 1;
+    };
+
+    static State& Get() {
+        static State& state = [] -> State& {
+            State& created = *new State;
+            Common::Watchdog::AddState("Syncpoint waits", [&created] {
+                std::unique_lock lock{created.mutex, std::try_to_lock};
+                if (!lock) {
+                    return std::string("(busy)");
+                }
+                std::string text = created.waits.empty() ? "none" : "";
+                for (const auto& [wait, info] : created.waits) {
+                    text += std::format(
+                        "{}syncpt {} target {} (host {}, guest {}) for {:.1f} s",
+                        text.empty() ? "" : "; ", info.id, info.target,
+                        info.manager->GetHostSyncpointValue(info.id),
+                        info.manager->GetGuestSyncpointValue(info.id),
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                      info.start)
+                            .count());
+                }
+                return text;
+            });
+            return created;
+        }();
+        return state;
+    }
+};
+} // Anonymous namespace
 
 nvhost_ctrl::nvhost_ctrl(Core::System& system_, EventInterface& events_interface_,
                          NvCore::Container& core_)
@@ -148,20 +211,20 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
 
     const auto check_failing = [&]() {
         if (events[slot].fails > 2) {
-            const auto stall_start = std::chrono::steady_clock::now();
             {
+                const auto stall_start = std::chrono::steady_clock::now();
                 auto lk = system.StallApplication();
+                const u64 wait = BlockingWaits::Begin(host1x_syncpoint_manager, fence_id,
+                                                      target_value);
                 host1x_syncpoint_manager.WaitHost(fence_id, target_value);
+                BlockingWaits::End(wait);
                 system.UnstallApplication();
-            }
-            // Diagnostic: the whole guest was suspended until the GPU reached this fence.
-            const auto stall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now() - stall_start)
-                                      .count();
-            if (stall_ms >= 100) {
-                LOG_WARNING(Service_NVDRV,
-                            "Application stalled {} ms waiting for GPU syncpoint {} to reach {}",
-                            stall_ms, fence_id, target_value);
+                VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::GuestStalls);
+                VideoCore::FrameDiag::Add(
+                    VideoCore::FrameDiag::Counter::GuestStallUs,
+                    static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - stall_start)
+                                         .count()));
             }
             params.value.raw = target_value;
             return true;
@@ -199,7 +262,6 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
     params.value.raw = 0;
 
     event.status.store(EventState::Waiting, std::memory_order_release);
-    event.wait_started = std::chrono::steady_clock::now();
     event.assigned_syncpt = fence_id;
     event.assigned_value = target_value;
     if (is_allocation) {
@@ -215,19 +277,6 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
             auto& event_ = events[slot];
             if (event_.status.exchange(EventState::Signalling, std::memory_order_acq_rel) ==
                 EventState::Waiting) {
-                // eden-kledd diagnostic: how long the game waited for this GPU fence
-                const auto waited_ms{static_cast<u32>(
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                        std::chrono::steady_clock::now() - event_.wait_started)
-                        .count())};
-                u32 n{};
-                u32 worst{};
-                if (waited_ms >= 30 && fence_waits.Note(waited_ms, n, worst)) {
-                    LOG_WARNING(Service_NVDRV,
-                                "[Kledd] game waited for GPU fences: {} waits over 30 ms in the "
-                                "last 2 s (longest {} ms, syncpoint {} value {})",
-                                n, worst, event_.assigned_syncpt, event_.assigned_value);
-                }
                 event_.kevent->Signal(system.Kernel());
             }
             event_.status.store(EventState::Signalled, std::memory_order_release);
@@ -357,7 +406,7 @@ void nvhost_ctrl::CreateNvEvent(u32 event_id) {
     ASSERT(!event.kevent);
     ASSERT(!event.registered);
     ASSERT(!event.IsBeingUsed());
-    event.kevent = events_interface.CreateEvent(fmt::format("NVCTRL::NvEvent_{}", event_id));
+    event.kevent = events_interface.CreateEvent(std::format("NVCTRL::NvEvent_{}", event_id));
     event.status = EventState::Available;
     event.registered = true;
     const u64 mask = 1ULL << event_id;

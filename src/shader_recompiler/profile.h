@@ -15,6 +15,16 @@ enum class Stage : u32;
 struct Profile {
     u32 supported_spirv{0x00010000};
     bool unified_descriptor_binding{};
+    /// Texture arrays per pipeline whose elements a draw limits with a push constant (see
+    /// TextureArrayLimitsEnabled); 0 disables the limits.
+    u32 max_texture_array_limits{};
+    /// Texture arrays read through the GPU texture table where eligible (see
+    /// MarkTextureTableArrays).
+    bool gpu_texture_table{};
+    /// One host image per guest surface (EDEN_SURFACE_MODEL): single 2D textures may be bound
+    /// as the top-left part of a larger image, with their logical size in push constants
+    /// (SURFACE_LOGICAL_OFFSET); sampling coordinates are clamped and scaled to it.
+    bool surface_logical{};
     bool support_descriptor_aliasing{};
     bool support_int8{};
     bool support_uniform_and_storage_buffer_8bit{};
@@ -38,6 +48,8 @@ struct Profile {
     bool support_workgroup_layout_8bit_access{};
     bool support_workgroup_layout_16bit_access{};
     bool support_shader_quad_control{};
+    /// SPV_AMD_shader_early_and_late_fragment_tests (EarlyAndLateFragmentTestsAMD)
+    bool support_early_and_late_fragment_tests{};
     bool support_quad_shuffles{};
     bool support_vote{};
     bool support_shuffle_relative{};

@@ -45,4 +45,10 @@ void Host1x::StopDevice(s32 fd, ChannelType type) {
     devices[fd].emplace<std::monostate>();
 }
 
+void Host1x::StopAllDevices() {
+    for (auto& device : devices) {
+        device.emplace<std::monostate>();
+    }
+}
+
 } // namespace Tegra::Host1x

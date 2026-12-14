@@ -167,7 +167,14 @@ PresentManager::PresentManager(const vk::Instance& instance_,
     }
 }
 
-PresentManager::~PresentManager() = default;
+PresentManager::~PresentManager() {
+    // Stop presenting before the swapchain and the frames' semaphores are destroyed.
+    if (present_thread.joinable()) {
+        present_thread.request_stop();
+        present_thread.join();
+    }
+    swapchain.WaitForQueues();
+}
 
 Frame* PresentManager::GetRenderFrame() {
 

@@ -29,7 +29,7 @@ Config::Config(const ConfigType config_type)
 
 void Config::Initialize(const std::string& config_name) {
     const std::filesystem::path fs_config_loc = FS::GetEdenPath(FS::EdenPath::ConfigDir);
-    const auto config_file = fmt::format("{}.ini", config_name);
+    const auto config_file = std::format("{}.ini", config_name);
 
     switch (type) {
     case ConfigType::GlobalConfig:
@@ -212,12 +212,6 @@ void Config::ReadControlValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Controls));
 
     ReadCategory(Settings::Category::Controls);
-
-    // eden-kledd: mouse panning itself is never saved (Eden resets it every start); when mouse
-    // gyro is on, start with panning on so the gyro works without re-ticking it each time
-    if (Settings::values.kledd_mouse_gyro.GetValue()) {
-        Settings::values.mouse_panning = true;
-    }
 
     Settings::values.players.SetGlobal(!IsCustomConfig());
     for (std::size_t p = 0; p < Settings::values.players.GetValue().size(); ++p) {

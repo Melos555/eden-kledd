@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include "core/file_sys/fs_save_data_types.h"
 #include "core/hle/service/cmif_types.h"
@@ -30,6 +31,7 @@ class IFileSystem;
 class ISaveDataInfoReader;
 class ISaveDataTransferProhibiter;
 class IStorage;
+class RomFsReadHints;
 class IMultiCommitManager;
 
 enum class AccessLogVersion : u32 {
@@ -120,6 +122,11 @@ private:
     const Core::Reporter& reporter;
 
     FileSys::VirtualFile romfs;
+    /// Read hints for romfs (BCn cache prefetch), made with it.
+    std::shared_ptr<RomFsReadHints> romfs_hints;
+    /// The same for OpenDataStorageWithProgramIndex's storages, per program index (each open
+    /// makes a new view of the same RomFS image).
+    std::array<std::shared_ptr<RomFsReadHints>, 256> program_index_hints;
     u64 current_process_id = 0;
     u32 access_log_program_index = 0;
     AccessLogMode access_log_mode = AccessLogMode::None;

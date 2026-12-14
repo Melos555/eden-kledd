@@ -4,9 +4,7 @@
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <array>
 #include <cctype>
-#include <cstring>
 #include <locale>
 #include "common/hex_util.h"
 #include "common/logging.h"
@@ -23,7 +21,6 @@
 #include "core/hle/service/sm/sm.h"
 #include "core/memory.h"
 #include "core/memory/cheat_engine.h"
-#include <vector>
 #include "hid_core/resource_manager.h"
 #include "hid_core/resources/npad/npad.h"
 
@@ -78,13 +75,6 @@ void StandardVmCallbacks::MemoryReadUnsafe(VAddr address, void* data, u64 size) 
         return;
     }
 
-    // eden-kledd: with the cheat write fix on, cheat reads (pointer chains, conditions) skip the
-    // GPU readback the normal read does: game variables are written by the CPU, and asking the
-    // GPU side for them every tick only adds syncs.
-    if (true) { // eden-kledd v2 golden: cheat write fix locked on, the setting is ignored
-        process->GetMemory().ReadBlockUnsafe(address, data, size);
-        return;
-    }
     process->GetMemory().ReadBlock(address, data, size);
 }
 
@@ -97,84 +87,9 @@ void StandardVmCallbacks::MemoryWriteUnsafe(VAddr address, const void* data, u64
         return;
     }
 
-    // [Kledd] remember what was there before the first cheat write, but only inside main
-    // (code, code caves and main's own data). Heap values like health are left alone.
-    const auto& main = metadata.main_nso_extents;
-    if (main.size != 0 && address >= main.base && address + size <= main.base + main.size) {
-        std::scoped_lock lock{original_bytes_mutex};
-        for (u64 i = 0; i < size; ++i) {
-            if (!original_bytes.contains(address + i)) {
-                u8 old_value{};
-                process->GetMemory().ReadBlock(address + i, &old_value, 1);
-                original_bytes.emplace(address + i, old_value);
-            }
-        }
-    }
-
-    if (false) { // eden-kledd v2 golden: cheat write fix locked on, the setting is ignored
-        // eden-kledd: the old behaviour, for A/B tests
-        if (process->GetMemory().WriteBlock(address, data, size)) {
-            Core::InvalidateInstructionCacheRange(process, address, size);
-        }
-        return;
-    }
-
-    // Eden PR #4640: cheats write the same values over and over (12 times a second): a write that
-    // changes nothing has nothing to write or to invalidate
-    // eden-kledd: ReadBlockUnsafe, not ReadBlock. The normal read flushes GPU caches for the
-    // range, so checking every cheat write (12 times a second per cheat) made the GPU sync over
-    // and over: six times the 50 ms stutters of the build without this check (Nov 6 logs).
-    std::array<u8, 16> current{};
-    if (size <= current.size() &&
-        process->GetMemory().ReadBlockUnsafe(address, current.data(), size) &&
-        std::memcmp(current.data(), data, size) == 0) {
-        return;
-    }
-    if (!process->GetMemory().WriteBlock(address, data, size)) {
-        return;
-    }
-    // Only code needs the translated code dropped. Invalidating on every data write halted every
-    // emulated core and searched its translated blocks, at a cost that grows as more code is
-    // translated (the frame rate falling over a long session with cheats).
-    const auto is_executable = [process](VAddr page_address) {
-        Kernel::KMemoryInfo info{};
-        Kernel::Svc::PageInfo page_info{};
-        if (process->GetPageTable().QueryInfo(&info, &page_info, page_address) != ResultSuccess) {
-            return true;
-        }
-        return True(info.GetPermission() & Kernel::KMemoryPermission::UserExecute);
-    };
-    if (is_executable(address) || is_executable(address + size - 1)) {
+    if (process->GetMemory().WriteBlock(address, data, size)) {
         Core::InvalidateInstructionCacheRange(process, address, size);
     }
-}
-
-void StandardVmCallbacks::RestoreOriginalBytes() {
-    auto* const process = this->GetProcess();
-    std::scoped_lock lock{original_bytes_mutex};
-    if (process == nullptr) {
-        original_bytes.clear();
-        return;
-    }
-    std::size_t restored = 0;
-    for (auto it = original_bytes.begin(); it != original_bytes.end();) {
-        // write back one contiguous run at a time
-        const VAddr start = it->first;
-        std::vector<u8> run;
-        VAddr next = start;
-        while (it != original_bytes.end() && it->first == next) {
-            run.push_back(it->second);
-            ++next;
-            ++it;
-        }
-        if (process->GetMemory().IsValidVirtualAddress(start) &&
-            process->GetMemory().WriteBlock(start, run.data(), run.size())) {
-            Core::InvalidateInstructionCacheRange(process, start, run.size());
-            restored += run.size();
-        }
-    }
-    original_bytes.clear();
-    LOG_INFO(CheatEngine, "[Kledd] cheat turned off: restored {} original bytes in main", restored);
 }
 
 u64 StandardVmCallbacks::HidKeysDown() {
@@ -427,21 +342,12 @@ bool CheatEngine::SetCheatEnabled(u32 cheat_id, bool enabled) {
     }
     if (entry->enabled != enabled) {
         entry->enabled = enabled;
-        if (!enabled) {
-            is_pending_restore.store(true); // [Kledd] undo what it wrote
-        }
         is_pending_reload.store(true);
     }
     return true;
 }
 
 void CheatEngine::FrameCallback(std::chrono::nanoseconds ns_late) {
-    if (is_pending_restore.exchange(false)) {
-        if (auto* callbacks = static_cast<StandardVmCallbacks*>(vm.GetCallbacks())) {
-            callbacks->RestoreOriginalBytes();
-        }
-    }
-
     if (is_pending_reload.exchange(false)) {
         std::scoped_lock lock{cheats_mutex};
         vm.LoadProgram(cheats);

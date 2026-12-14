@@ -109,6 +109,9 @@ public:
         return extent;
     }
 
+    /// Waits until no queue operation still uses the swapchain or its semaphores.
+    void WaitForQueues();
+
 private:
     void CreateSwapchain(const VkSurfaceCapabilitiesKHR& capabilities);
     void CreateSemaphores();

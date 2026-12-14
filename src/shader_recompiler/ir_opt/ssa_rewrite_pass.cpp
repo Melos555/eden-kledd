@@ -18,6 +18,7 @@
 
 #include <deque>
 #include <map>
+#include <tuple>
 #include <span>
 #include "common/container/unordered_map.h"
 #include <variant>
@@ -65,11 +66,19 @@ struct DefTable {
         block->SetSsaRegValue(variable, value);
     }
 
+    // Predicates, flags and the indirect branch target live in the block, like registers.
+    static constexpr size_t ZERO_FLAG = IR::NUM_USER_PREDS;
+    static constexpr size_t SIGN_FLAG = ZERO_FLAG + 1;
+    static constexpr size_t CARRY_FLAG = ZERO_FLAG + 2;
+    static constexpr size_t OVERFLOW_FLAG = ZERO_FLAG + 3;
+    static constexpr size_t INDIRECT_BRANCH = ZERO_FLAG + 4;
+    static_assert(INDIRECT_BRANCH < IR::Block::NUM_SSA_OTHER_VALUES);
+
     const IR::Value& Def(IR::Block* block, IR::Pred variable) {
-        return preds[IR::PredIndex(variable)][block];
+        return block->SsaOtherValue(IR::PredIndex(variable));
     }
     void SetDef(IR::Block* block, IR::Pred variable, const IR::Value& value) {
-        preds[IR::PredIndex(variable)].insert_or_assign(block, value);
+        block->SetSsaOtherValue(IR::PredIndex(variable), value);
     }
 
     const IR::Value& Def(IR::Block* block, GotoVariable variable) {
@@ -80,48 +89,42 @@ struct DefTable {
     }
 
     const IR::Value& Def(IR::Block* block, IndirectBranchVariable) {
-        return indirect_branch_var[block];
+        return block->SsaOtherValue(INDIRECT_BRANCH);
     }
     void SetDef(IR::Block* block, IndirectBranchVariable, const IR::Value& value) {
-        indirect_branch_var.insert_or_assign(block, value);
+        block->SetSsaOtherValue(INDIRECT_BRANCH, value);
     }
 
     const IR::Value& Def(IR::Block* block, ZeroFlagTag) {
-        return zero_flag[block];
+        return block->SsaOtherValue(ZERO_FLAG);
     }
     void SetDef(IR::Block* block, ZeroFlagTag, const IR::Value& value) {
-        zero_flag.insert_or_assign(block, value);
+        block->SetSsaOtherValue(ZERO_FLAG, value);
     }
 
     const IR::Value& Def(IR::Block* block, SignFlagTag) {
-        return sign_flag[block];
+        return block->SsaOtherValue(SIGN_FLAG);
     }
     void SetDef(IR::Block* block, SignFlagTag, const IR::Value& value) {
-        sign_flag.insert_or_assign(block, value);
+        block->SetSsaOtherValue(SIGN_FLAG, value);
     }
 
     const IR::Value& Def(IR::Block* block, CarryFlagTag) {
-        return carry_flag[block];
+        return block->SsaOtherValue(CARRY_FLAG);
     }
     void SetDef(IR::Block* block, CarryFlagTag, const IR::Value& value) {
-        carry_flag.insert_or_assign(block, value);
+        block->SetSsaOtherValue(CARRY_FLAG, value);
     }
 
     const IR::Value& Def(IR::Block* block, OverflowFlagTag) {
-        return overflow_flag[block];
+        return block->SsaOtherValue(OVERFLOW_FLAG);
     }
     void SetDef(IR::Block* block, OverflowFlagTag, const IR::Value& value) {
-        overflow_flag.insert_or_assign(block, value);
+        block->SetSsaOtherValue(OVERFLOW_FLAG, value);
     }
 
-    std::array<ValueMap, IR::NUM_USER_PREDS> preds;
     // TODO: Requires stable iterators
     std::unordered_map<u32, ValueMap> goto_vars;
-    ValueMap indirect_branch_var;
-    ValueMap zero_flag;
-    ValueMap sign_flag;
-    ValueMap carry_flag;
-    ValueMap overflow_flag;
 };
 
 IR::Opcode UndefOpcode(IR::Reg) noexcept {
@@ -169,11 +172,12 @@ public:
 
     template <typename Type>
     IR::Value ReadVariable(Type variable, IR::Block* root_block) {
-        // TODO: Windows commits sodoku if you use small_vector
-        std::vector<ReadState<Type>> stack{
-            ReadState<Type>(nullptr),
-            ReadState<Type>(root_block),
-        };
+        // One work stack per variable type, kept between reads: a read never starts another
+        // (nothing below reads a variable), so it is empty again whenever a read begins.
+        auto& stack{std::get<std::vector<ReadState<Type>>>(read_stacks)};
+        stack.clear();
+        stack.emplace_back(nullptr);
+        stack.emplace_back(root_block);
         const auto prepare_phi_operand{[&] {
             if (stack.back().pred_it == stack.back().pred_end) {
                 IR::Inst* const phi{stack.back().phi};
@@ -302,6 +306,11 @@ private:
 
     // TODO: Windows dies with stack exhaustion?
     std::unordered_map<IR::Block*, std::map<Variant, IR::Inst*>> incomplete_phis;
+    std::tuple<std::vector<ReadState<IR::Reg>>, std::vector<ReadState<IR::Pred>>,
+               std::vector<ReadState<ZeroFlagTag>>, std::vector<ReadState<SignFlagTag>>,
+               std::vector<ReadState<CarryFlagTag>>, std::vector<ReadState<OverflowFlagTag>>,
+               std::vector<ReadState<GotoVariable>>, std::vector<ReadState<IndirectBranchVariable>>>
+        read_stacks;
     DefTable current_def;
 };
 
@@ -403,13 +412,16 @@ void SsaRewritePass(IR::Program& program) {
         VisitBlock(pass, *block);
     }
     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
+        // The pass keeps each block's phis at its start (they are prepended, and a trivial phi
+        // is reinserted after the remaining ones): the first other instruction ends them.
         for (IR::Inst& inst : (*block)->Instructions()) {
-            if (inst.GetOpcode() == IR::Opcode::Phi) {
-                if (inst.Type() == IR::Type::Opaque) {
-                    inst.SetFlags(GetConcreteType(&inst));
-                }
-                inst.OrderPhiArgs();
+            if (inst.GetOpcode() != IR::Opcode::Phi) {
+                break;
             }
+            if (inst.Type() == IR::Type::Opaque) {
+                inst.SetFlags(GetConcreteType(&inst));
+            }
+            inst.OrderPhiArgs();
         }
     }
 }

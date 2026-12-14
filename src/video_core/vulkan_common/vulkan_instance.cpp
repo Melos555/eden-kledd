@@ -115,7 +115,8 @@ void RemoveUnavailableLayers(const vk::InstanceDispatch& dld, std::vector<const 
 
 vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceDispatch& dld,
                             u32 required_version, Core::Frontend::WindowSystemType window_type,
-                            bool enable_validation) {
+                            bool enable_validation,
+                            std::vector<std::string>* enabled_extensions) {
     if (!library.IsOpen()) {
         LOG_ERROR(Render_Vulkan, "Vulkan library not available");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
@@ -159,6 +160,9 @@ vk::Instance CreateInstance(const Common::DynamicLibrary& library, vk::InstanceD
     if (!vk::Load(*instance, dld)) {
         LOG_ERROR(Render_Vulkan, "Failed to load Vulkan instance function pointers");
         throw vk::Exception(VK_ERROR_INITIALIZATION_FAILED);
+    }
+    if (enabled_extensions != nullptr) {
+        enabled_extensions->assign(extensions.begin(), extensions.end());
     }
     return instance;
 }

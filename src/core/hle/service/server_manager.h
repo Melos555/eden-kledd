@@ -51,6 +51,9 @@ public:
     Result ManageDeferral(Kernel::KEvent** out_event);
 
     Result LoopProcess();
+    /// For a manager whose loop will never run (it came after the kernel closed its services):
+    /// lets it be destroyed without waiting for that loop.
+    void Abandon();
     void StartAdditionalHostThreads(const char* name, size_t num_threads);
 
     static void RunServer(std::unique_ptr<ServerManager>&& server);

@@ -202,6 +202,66 @@ struct Values {
 
     // Core
     SwitchableSetting<bool> use_multi_core{linkage, true, "use_multi_core", Category::Core};
+
+    /// Show the controller debug overlay (the real pad state plus the logic's actions)
+    SwitchableSetting<bool> console_debug_overlay{linkage, true, "console_debug_overlay",
+                                                  Category::LibraryApplet,
+                                                  Specialization::Default, true, true};
+    /// Modern Console: each player's starting input profile, comma-separated in player order
+    Setting<std::string> modern_seat_profiles{linkage, std::string{}, "modern_seat_profiles",
+                                              Category::LibraryApplet};
+    /// Name a controller on screen for a moment when it takes a player or leaves one
+    SwitchableSetting<bool> console_hints{linkage, true, "console_hints", Category::LibraryApplet,
+                                          Specialization::Default, true, true};
+    /// The overlay's button history: shown, how many inputs it keeps, how long each lasts (in
+    /// seconds), and the time between inputs
+    SwitchableSetting<bool> console_history{linkage, true, "console_history",
+                                            Category::LibraryApplet};
+    SwitchableSetting<int, true> console_history_size{
+        linkage, 10, 5, 20, "console_history_size", Category::LibraryApplet};
+    SwitchableSetting<int, true> console_history_seconds{
+        linkage, 5, 1, 30, "console_history_seconds", Category::LibraryApplet};
+    SwitchableSetting<bool> console_history_gaps{linkage, false, "console_history_gaps",
+                                                 Category::LibraryApplet};
+    /// Under Steam: Eden reads the real controllers instead of Steam's virtual ones. At startup.
+    SwitchableSetting<bool> console_bypass_steam{linkage, false, "console_bypass_steam",
+                                                 Category::LibraryApplet};
+    /// Modern Console: when a game only takes Joy-Cons, controllers act as Joy-Cons
+    SwitchableSetting<bool> console_joycon_auto{linkage, true, "console_joycon_auto",
+                                                Category::LibraryApplet};
+    /// Modern Console: pause when a player's controller is turned off or gone for 3 seconds,
+    /// resume when a controller takes the player again
+    SwitchableSetting<bool> console_pause_disconnect{linkage, true, "console_pause_disconnect",
+                                                     Category::LibraryApplet};
+    /// Modern Console: controllers' player lights and light bars show their player
+    SwitchableSetting<bool> console_player_lights{linkage, true, "console_player_lights",
+                                                  Category::LibraryApplet};
+    /// Modern Console: Xbox and PlayStation style buttons by label instead of position
+    SwitchableSetting<bool> console_button_labels{linkage, false, "console_button_labels",
+                                                  Category::LibraryApplet};
+    /// Detailed controller traces in the log, for bug reports
+    SwitchableSetting<bool> console_debug_probes{linkage, false, "console_debug_probes",
+                                                 Category::LibraryApplet};
+
+    /// The user picked the handheld's own pad (picker or Identify): auto-detect keeps it
+    SwitchableSetting<bool> builtin_pad_manual{linkage, false, "builtin_pad_manual",
+                                               Category::Core};
+
+    /// The handheld's own pad identity, latched when Handheld Console Mode engages
+    SwitchableSetting<std::string> builtin_pad_identity{linkage, std::string{},
+                                                        "builtin_pad_identity", Category::Core};
+
+    /// A controller the user removed as the handheld's own (Steam handle, else identity):
+    /// auto-detect skips it until it is allowed again
+    SwitchableSetting<std::string> builtin_pad_blocked{linkage, std::string{},
+                                                       "builtin_pad_blocked", Category::Core};
+    /// Under Steam, the handheld's own pad's Steam handle: stable across sessions, unlike the
+    /// virtual pads' shared GUID
+    SwitchableSetting<std::string> builtin_pad_steam_handle{
+        linkage, std::string{}, "builtin_pad_steam_handle", Category::Core};
+    /// The user picked the Steam handle (picker or Identify): kept whatever the pad reports
+    SwitchableSetting<bool> builtin_pad_steam_manual{linkage, false, "builtin_pad_steam_manual",
+                                                     Category::Core};
     SwitchableSetting<MemoryLayout, true> memory_layout_mode{linkage,
                                                              MemoryLayout::Memory_4Gb,
                                                              "memory_layout_mode",
@@ -540,6 +600,8 @@ struct Values {
 
     SwitchableSetting<NvdecEmulation> nvdec_emulation{linkage, NvdecEmulation::Cpu,
                                                       "nvdec_emulation", Category::RendererAdvanced};
+    SwitchableSetting<bool> gpu_video_processing{linkage, true, "gpu_video_processing",
+                                                 Category::RendererAdvanced};
 
     SwitchableSetting<AnisotropyMode, true> max_anisotropy{linkage,
 #ifdef __ANDROID__
@@ -564,9 +626,8 @@ struct Values {
                                                                true,
                                                                true};
 
-    // eden-kledd v2 golden: BC7 by default (Melos's tested setup, saves video memory)
     SwitchableSetting<AstcRecompression, true> astc_recompression{linkage,
-                                                                  AstcRecompression::Bc7,
+                                                                  AstcRecompression::Uncompressed,
                                                                   "astc_recompression",
                                                                   Category::RendererAdvanced};
 
@@ -607,6 +668,14 @@ struct Values {
     SwitchableSetting<bool> barrier_feedback_loops{linkage, true, "barrier_feedback_loops",
                                                    Category::RendererAdvanced};
 
+    // BCn replacements for ASTC textures (video_core/texture_cache/bcn_cache.h); also exports the
+    // ASTC textures the cache doesn't have yet, for conversion.
+    SwitchableSetting<bool> bcn_cache_enabled{linkage, false, "bcn_cache_enabled",
+                                              Category::RendererAdvanced};
+    // Converts the game's new ASTC exports into the BCn cache on the loading screen.
+    SwitchableSetting<bool> bcn_convert_on_start{linkage, false, "bcn_convert_on_start",
+                                                 Category::RendererAdvanced};
+
     SwitchableSetting<bool> enable_buffer_history{linkage,
                                                   false,
                                                   "enable_buffer_history",
@@ -641,8 +710,6 @@ struct Values {
                                                         Specialization::Default,
                                                         true,
                                                         true};
-    SwitchableSetting<bool> nce_invalidation_gpu_readback{
-        linkage, false, "nce_invalidation_gpu_readback", Category::RendererHacks};
     SwitchableSetting<bool> async_presentation{linkage,
 #ifdef __ANDROID__
                                                true,
@@ -654,100 +721,36 @@ struct Values {
     SwitchableSetting<bool> fix_bloom_effects{linkage, false, "fix_bloom_effects",
                                                      Category::RendererHacks};
 
-    // eden-kledd: log small DMA image-to-buffer readbacks (scan visor investigation)
-    SwitchableSetting<bool> kledd_dma_readback_log{linkage, false, "kledd_dma_readback_log",
-                                                   Category::RendererHacks};
-    // eden-kledd: log frames that take too long, with texture/pipeline work done in them
-    SwitchableSetting<bool> kledd_frame_log{linkage, false, "kledd_frame_log",
-                                            Category::RendererHacks};
-    // eden-kledd: MP4 Beyond 1.1.0 shot probe, writes log/kledd_shot_probe.txt (log only)
-    SwitchableSetting<bool> kledd_shot_probe{linkage, false, "kledd_shot_probe",
-                                             Category::RendererHacks};
-    // eden-kledd: keep recently used textures longer before the garbage collector deletes them
-    SwitchableSetting<bool> kledd_gentle_gc{linkage, false, "kledd_gentle_gc",
-                                            Category::RendererHacks};
-    // eden-kledd "D" preset (Nov 3 2026 tests): delta upload on, early buffer release off,
-    // texture cleanup keep 5 s, async unswizzle GPU / Normal are locked in code. Their settings
-    // stay defined (hidden in the UI) only so existing config files still load cleanly.
-    // eden-kledd: okboomerxd's z-group delta upload for big streamed textures (Prime 4).
-    // v2 golden: off by default; with it on, textures go black after doors in every test
-    // (docs/logs/delta-upload.md), with it off never
-    SwitchableSetting<bool> kledd_delta_upload{linkage, false, "kledd_delta_upload",
-                                               Category::RendererHacks};
-    // eden-kledd: with delta upload, re-read one z group of a watched pool per frame in the
-    // background (catches writes the watch missed: black/stale textures in Prime 4)
-    SwitchableSetting<bool> kledd_delta_refresh{linkage, true, "kledd_delta_refresh",
-                                                Category::RendererHacks};
-    // eden-kledd: with async unswizzle GPU, hand big deltas (>= 16 MiB) to the GPU unswizzle
-    // queue. Off = do them on the spot, as in CPU mode (test for the black textures)
-    SwitchableSetting<bool> kledd_delta_async{linkage, true, "kledd_delta_async",
-                                              Category::RendererHacks};
-    // eden-kledd: background refresh speed = z groups re-read per frame, spread round-robin
-    // over the watched pools (1 = the old one-per-frame pace)
-    SwitchableSetting<u32, true> kledd_delta_refresh_speed{linkage,           4, 1, 16,
-                                                           "kledd_delta_refresh_speed",
-                                                           Category::RendererHacks,
-                                                           Specialization::Countable};
-    // eden-kledd: hand the frame buffer back right after compose (Eden #4548) instead of on the
-    // next compose. Off = the older behaviour, where the game can't queue frames as far ahead.
-    SwitchableSetting<bool> kledd_early_buffer_release{linkage, false,
-                                                       "kledd_early_buffer_release",
-                                                       Category::RendererHacks};
-    // eden-kledd: okboomerxd's audio hold. While the game is stalled (waiting for the GPU, or late
-    // with its audio updates) the audio pauses instead of looping a buffer (the buzz).
-    SwitchableSetting<bool> kledd_audio_hold{linkage, true, "kledd_audio_hold",
-                                             Category::RendererHacks};
-    // eden-kledd: John's resumable texture cleanup sweep (Unified-GC branch). Off = the 5 s
-    // cleanup with the old walk from the oldest image every frame. v2 golden: off by default.
-    SwitchableSetting<bool> kledd_resumable_gc{linkage, false, "kledd_resumable_gc",
-                                               Category::RendererHacks};
-    // eden-kledd v3 + Nomad lab: Nomad's (vasishath) sparse texture fixes: page-level refresh of
-    // Metroid Prime 4's big lighting volumes, sparse residency, keep them alive while in use.
-    // Off = the old full-upload path. Takes effect after restarting the game.
-    SwitchableSetting<bool> kledd_sparse_fixes{linkage, true, "kledd_sparse_fixes",
-                                               Category::RendererHacks};
-    // eden-kledd v3 + Nomad lab: Nomad's partial ASTC refresh (re-decode only rewritten rows).
-    // Never used together with BC7 recompression.
-    SwitchableSetting<bool> kledd_partial_astc{linkage, true, "kledd_partial_astc",
-                                               Category::RendererHacks};
-    // eden-kledd: Eden PR #4640, cheat writes that change nothing are skipped and only writes to
-    // code drop translated code. Off = the old behaviour (slower over long sessions with cheats).
-    SwitchableSetting<bool> kledd_cheat_write_fix{linkage, true, "kledd_cheat_write_fix",
-                                                  Category::RendererHacks};
-    // eden-kledd: descriptor stride fix by Amicuchu (Eden PR #4549), as a toggle for testing
-    SwitchableSetting<bool> kledd_descriptor_stride_fix{linkage, true,
-                                                        "kledd_descriptor_stride_fix",
-                                                        Category::RendererHacks};
-    // eden-kledd: max descriptors per dynamically indexed array (Eden default 1024)
-    SwitchableSetting<u32, true> kledd_descriptor_max{linkage,           256, 32, 1024,
-                                                      "kledd_descriptor_max",
-                                                      Category::RendererHacks,
-                                                      Specialization::Countable};
-    // eden-kledd: keep unused textures at least this many seconds (0 = off, count frames)
-    SwitchableSetting<u32, true> kledd_gc_seconds{linkage,           5,   0, 120,
-                                                  "kledd_gc_seconds", Category::RendererHacks,
-                                                  Specialization::Countable};
-    // eden-kledd: with BC7 recompression + GPU ASTC decoding, encode BC7 on the GPU (v2 golden: on)
-    SwitchableSetting<bool> kledd_gpu_bc7{linkage, true, "kledd_gpu_bc7",
-                                          Category::RendererHacks};
-
     SwitchableSetting<bool> emulate_bgr565{linkage, false, "emulate_bgr565",
                                             Category::RendererHacks};
 
     SwitchableSetting<bool> use_asynchronous_shaders{linkage, false, "use_asynchronous_shaders",
                                                      Category::RendererHacks};
+    /// Vulkan: pipelines built while playing link graphics pipeline libraries (optimized in the
+    /// background). EDEN_PIPELINE_LIBRARIES (=1, =boot, =0) overrides it.
+    SwitchableSetting<bool> use_pipeline_libraries{linkage, false, "use_pipeline_libraries",
+                                                   Category::RendererHacks};
+
+    SwitchableSetting<GpuUnswizzleSize> gpu_unswizzle_texture_size{linkage,
+                                                  GpuUnswizzleSize::Large,
+                                                  "gpu_unswizzle_texture_size",
+                                                  Category::RendererHacks,
+                                                  Specialization::Default};
+
+    SwitchableSetting<GpuUnswizzle> gpu_unswizzle_stream_size{linkage,
+                                                  GpuUnswizzle::Medium,
+                                                  "gpu_unswizzle_stream_size",
+                                                  Category::RendererHacks,
+                                                  Specialization::Default};
 
     SwitchableSetting<GpuUnswizzleChunk> gpu_unswizzle_chunk_size{linkage,
-                                                  GpuUnswizzleChunk::Normal,
+                                                  GpuUnswizzleChunk::Medium,
                                                   "gpu_unswizzle_chunk_size",
                                                   Category::RendererHacks,
                                                   Specialization::Default};
 
-    SwitchableSetting<AsyncUnswizzleMode> async_unswizzle_mode{linkage,
-                                                  AsyncUnswizzleMode::Gpu,
-                                                  "async_unswizzle_mode",
-                                                  Category::RendererHacks,
-                                                  Specialization::Default};
+    SwitchableSetting<bool> gpu_unswizzle_enabled{linkage, false, "gpu_unswizzle_enabled",
+                                                  Category::RendererHacks};
 
     SwitchableSetting<ExtendedDynamicState> dyna_state{linkage,
 #if defined(__ANDROID__)
@@ -897,79 +900,6 @@ struct Values {
                                                    linkage, 18, 0, 100, "mouse_panning_decay_strength", Category::Controls};
     Setting<u8, true> mouse_panning_min_decay{
                                               linkage, 6, 0, 100, "mouse_panning_min_decay", Category::Controls};
-    // eden-kledd: in mouse panning mode, send mouse movement as gyro (motion) instead of stick
-    Setting<bool> kledd_mouse_gyro{linkage, false, "kledd_mouse_gyro", Category::Controls};
-    // eden-kledd: put horizontal mouse movement on gyro Z (yaw) instead of gyro Y
-    Setting<bool> kledd_mouse_gyro_yaw_z{linkage, true, "kledd_mouse_gyro_yaw_z",
-                                         Category::Controls};
-    // eden-kledd: mouse gyro smoothing, number of 5 ms updates averaged (1 = off)
-    Setting<u8, true> kledd_mouse_gyro_smoothing{linkage, 1, 1, 8, "kledd_mouse_gyro_smoothing",
-                                                 Category::Controls};
-    // eden-kledd: mouse gyro also reports gravity (v1 behaviour). Off = no gravity, so Eden's
-    // drift correction can't pull the aim back toward level
-    Setting<bool> kledd_mouse_gyro_gravity{linkage, true, "kledd_mouse_gyro_gravity2",
-                                           Category::Controls};
-    // eden-kledd: flip the direction of the world-vertical yaw correction (test toggle)
-    Setting<bool> kledd_mouse_gyro_tilt_flip{linkage, false, "kledd_mouse_gyro_tilt_flip",
-                                             Category::Controls};
-    // eden-kledd: when the imaginary controller hits its up/down limit, re-sync Eden's orientation
-    Setting<bool> kledd_mouse_gyro_auto_level{linkage, true, "kledd_mouse_gyro_auto_level",
-                                              Category::Controls};
-    // eden-kledd: skip Eden's drift correction / bias learning for mouse motion
-    Setting<bool> kledd_mouse_gyro_no_fusion{linkage, false, "kledd_mouse_gyro_no_fusion",
-                                             Category::Controls};
-    // eden-kledd: average the mouse gyro over the game's last frame instead of a fixed window
-    Setting<bool> kledd_mouse_gyro_frame_avg{linkage, true, "kledd_mouse_gyro_frame_avg",
-                                             Category::Controls};
-    // eden-kledd: absolute mouse gyro (cursor mode): the mouse position in the game window sets
-    // the imaginary controller's angle; the cursor is kept inside the window instead of centered
-    Setting<bool> kledd_mouse_gyro_absolute{linkage, false, "kledd_mouse_gyro_absolute",
-                                            Category::Controls};
-    // eden-kledd: absolute mode calibration: degrees of tilt at the left/right and top/bottom edge
-    Setting<u8, true> kledd_mouse_gyro_abs_range_x{linkage, 30, 1, 90,
-                                                   "kledd_mouse_gyro_abs_range_x",
-                                                   Category::Controls};
-    Setting<u8, true> kledd_mouse_gyro_abs_range_y{linkage, 17, 1, 75,
-                                                   "kledd_mouse_gyro_abs_range_y",
-                                                   Category::Controls};
-    // eden-kledd: absolute mode: instead of the degree boxes, take Metroid Prime 4's in-game
-    // cursor aiming sensitivity (0-100) and compute the edge angle from it:
-    // degrees = 692 / (sensitivity + 11.5), measured by Melos at 0, 26, 45, 75 and 100
-    Setting<bool> kledd_mouse_gyro_abs_from_game{linkage, true, "kledd_mouse_gyro_abs_from_game",
-                                                 Category::Controls};
-    Setting<u8, true> kledd_mouse_gyro_game_sens_x{linkage, 50, 0, 100,
-                                                   "kledd_mouse_gyro_game_sens_x",
-                                                   Category::Controls};
-    Setting<u8, true> kledd_mouse_gyro_game_sens_y{linkage, 50, 0, 100,
-                                                   "kledd_mouse_gyro_game_sens_y",
-                                                   Category::Controls};
-    // eden-kledd: absolute mode: show the real mouse cursor (for calibration)
-    Setting<bool> kledd_mouse_gyro_abs_show_cursor{linkage, false,
-                                                   "kledd_mouse_gyro_abs_show_cursor",
-                                                   Category::Controls};
-    // eden-kledd: write log/kledd_mouse_gyro.txt (probe)
-    Setting<bool> kledd_mouse_gyro_probe{linkage, false, "kledd_mouse_gyro_probe",
-                                         Category::Controls};
-    // eden-kledd: with gravity off, re-sync Eden's tilt whenever the up/down aim moved 5 degrees
-    // (an automatic Gravity Check), so turning speed doesn't depend on where you look
-    Setting<bool> kledd_mouse_gyro_tilt_resync{linkage, false, "kledd_mouse_gyro_tilt_resync",
-                                               Category::Controls};
-    // eden-kledd: pressing R (the game's own gyro re-center in Metroid Prime 4) also does a
-    // Gravity Check, so the mouse/aim and the game's reticle re-center together
-    // eden-kledd: the mouse movement window follows long frames up to 1 s (was capped at 100 ms),
-    // so a door hitch no longer drops the start of a turn
-    Setting<bool> kledd_mouse_gyro_hitch_window{linkage, true, "kledd_mouse_gyro_hitch_window",
-                                                Category::Controls};
-    Setting<bool> kledd_mouse_gyro_r_recenter{linkage, false, "kledd_mouse_gyro_r_recenter",
-                                              Category::Controls};
-    // eden-kledd: camera (relative) mouse gyro: while ZL (lock-on) is held, the mouse drives the
-    // right stick instead of the gyro (games that ignore motion while locked on)
-    Setting<bool> kledd_mouse_gyro_zl_stick{linkage, false, "kledd_mouse_gyro_zl_stick",
-                                            Category::Controls};
-    // eden-kledd: right stick sensitivity while the mouse drives the stick (ZL held or toggle)
-    Setting<u8, true> kledd_mouse_stick_sensitivity{linkage, 50, 1, 100,
-                                                    "kledd_mouse_stick_sensitivity",
-                                                    Category::Controls};
 
     Setting<bool> emulate_analog_keyboard{linkage, false, "emulate_analog_keyboard",
                                           Category::Controls};
@@ -998,6 +928,14 @@ struct Values {
 
     // Data Storage
     Setting<bool> use_virtual_sd{linkage, true, "use_virtual_sd", Category::DataStorage};
+    // Choices of the ASTC to BCn converter (VideoCommon::BcnConvertOptions), also used when
+    // converting at game start: mode (0 Quality .. 3 Smallest), BC7 effort (-1 default), and
+    // whether exports are kept after converting.
+    Setting<u32> bcn_convert_mode{linkage, 1, "bcn_convert_mode", Category::DataStorage};
+    Setting<s32> bcn_convert_bc7_effort{linkage, -1, "bcn_convert_bc7_effort",
+                                        Category::DataStorage};
+    Setting<bool> bcn_convert_keep_exports{linkage, false, "bcn_convert_keep_exports",
+                                           Category::DataStorage};
     Setting<bool> gamecard_inserted{linkage, false, "gamecard_inserted", Category::DataStorage};
     Setting<bool> gamecard_current_game{linkage, false, "gamecard_current_game",
                                         Category::DataStorage};

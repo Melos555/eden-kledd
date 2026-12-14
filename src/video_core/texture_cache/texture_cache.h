@@ -6,23 +6,21 @@
 
 #pragma once
 
-#include <algorithm>
-#include <chrono>
 #include <limits>
 #include <numeric>
 #include <optional>
-#include <bit>
-#include <condition_variable>
 #include <algorithm>
+#include <format>
+#include <bit>
 #include <cstring>
-#include <fmt/format.h>
-#include <thread>
+#include <mutex>
+#include <set>
+#include <tuple>
+#include "common/cityhash.h"
 #include "common/container/unordered_map.h"
-#include "core/memory.h"
 #include <boost/container/small_vector.hpp>
 
 #include "common/alignment.h"
-#include "common/kledd_frame_stats.h"
 #include "common/settings.h"
 #include "common/slot_vector.h"
 #include "video_core/control/channel_state.h"
@@ -30,19 +28,29 @@
 #include "video_core/engines/kepler_compute.h"
 #include "video_core/guest_memory.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
+#include "video_core/host1x/vic_diag.h"
 #include "video_core/texture_cache/accelerated_swizzle.h"
+#include "video_core/texture_cache/bcn_cache.h"
+#include "video_core/texture_cache/level_set.h"
+#include "video_core/frame_diag.h"
 #include "video_core/texture_cache/image_view_base.h"
 #include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 #include "video_core/texture_cache/util.h"
-#include "video_core/texture_cache/accelerated_swizzle.h"
 #include "video_core/textures/decoders.h"
 
 namespace VideoCommon {
 
+/// Texture view types the surface model's shaders handle as part of a larger image (the views of
+/// single-layer images: a 2D array has one layer; a 3D view keeps the depth).
+inline bool IsSurfaceViewType(ImageViewType type) {
+    return type == ImageViewType::e2D || type == ImageViewType::e2DArray ||
+           type == ImageViewType::e3D;
+}
+
+
 using Tegra::Texture::TICEntry;
 using Tegra::Texture::TSCEntry;
-using Tegra::Texture::UnswizzleTexture;
 using VideoCore::Surface::GetFormatType;
 using VideoCore::Surface::PixelFormat;
 using VideoCore::Surface::SurfaceType;
@@ -90,24 +98,45 @@ TextureCache<P>::TextureCache(Runtime& runtime_, Tegra::MaxwellDeviceMemoryManag
         minimum_memory = 0;
     }
 
-    // eden-kledd v3 + Nomad lab: async unswizzle mode and chunk size are adjustable again
-    // (defaults GPU / Normal = 128 slices, the v2 golden values)
-    async_unswizzle_mode = Settings::values.async_unswizzle_mode.GetValue();
-    if (async_unswizzle_mode == Settings::AsyncUnswizzleMode::Off) {
-        async_unswizzle_slices_per_batch = 0;
-    } else switch (Settings::values.gpu_unswizzle_chunk_size.GetValue()) {
-    case Settings::GpuUnswizzleChunk::VeryLow: async_unswizzle_slices_per_batch = 32; break;
-    case Settings::GpuUnswizzleChunk::Low:     async_unswizzle_slices_per_batch = 64; break;
-    case Settings::GpuUnswizzleChunk::Normal:  async_unswizzle_slices_per_batch = 128; break;
-    case Settings::GpuUnswizzleChunk::Medium:  async_unswizzle_slices_per_batch = 256; break;
-    case Settings::GpuUnswizzleChunk::High:    async_unswizzle_slices_per_batch = 512; break;
-    case Settings::GpuUnswizzleChunk::Off:     async_unswizzle_slices_per_batch = 0; break;
-    default:                                   async_unswizzle_slices_per_batch = 128;
+    const bool gpu_unswizzle_enabled = Settings::values.gpu_unswizzle_enabled.GetValue();
+
+    if (gpu_unswizzle_enabled) {
+        switch (Settings::values.gpu_unswizzle_texture_size.GetValue()) {
+            case Settings::GpuUnswizzleSize::VerySmall:    gpu_unswizzle_maxsize = 16_MiB; break;
+            case Settings::GpuUnswizzleSize::Small:        gpu_unswizzle_maxsize = 32_MiB; break;
+            case Settings::GpuUnswizzleSize::Normal:       gpu_unswizzle_maxsize = 128_MiB; break;
+            case Settings::GpuUnswizzleSize::Large:        gpu_unswizzle_maxsize = 256_MiB; break;
+            case Settings::GpuUnswizzleSize::VeryLarge:    gpu_unswizzle_maxsize = 512_MiB; break;
+            default:                                       gpu_unswizzle_maxsize = 128_MiB; break;
+        }
+
+        switch (Settings::values.gpu_unswizzle_stream_size.GetValue()) {
+            case Settings::GpuUnswizzle::VeryLow: swizzle_chunk_size = 4_MiB; break;
+            case Settings::GpuUnswizzle::Low:     swizzle_chunk_size = 8_MiB; break;
+            case Settings::GpuUnswizzle::Normal:  swizzle_chunk_size = 16_MiB; break;
+            case Settings::GpuUnswizzle::Medium:  swizzle_chunk_size = 32_MiB; break;
+            case Settings::GpuUnswizzle::High:    swizzle_chunk_size = 64_MiB; break;
+            default:                              swizzle_chunk_size = 16_MiB;
+        }
+
+        switch (Settings::values.gpu_unswizzle_chunk_size.GetValue()) {
+            case Settings::GpuUnswizzleChunk::VeryLow: swizzle_slices_per_batch = 32; break;
+            case Settings::GpuUnswizzleChunk::Low:     swizzle_slices_per_batch = 64; break;
+            case Settings::GpuUnswizzleChunk::Normal:  swizzle_slices_per_batch = 128; break;
+            case Settings::GpuUnswizzleChunk::Medium:  swizzle_slices_per_batch = 256; break;
+            case Settings::GpuUnswizzleChunk::High:    swizzle_slices_per_batch = 512; break;
+            default:                                   swizzle_slices_per_batch = 128;
+        }
+    } else {
+        gpu_unswizzle_maxsize = 0;
+        swizzle_chunk_size = 0;
+        swizzle_slices_per_batch = 0;
     }
 }
 
 template <class P>
 void TextureCache<P>::RunGarbageCollector() {
+    VideoCore::FrameDiag::ScopedTimer gc_timer{VideoCore::FrameDiag::Counter::GcUs};
     bool high_priority_mode = false;
     bool aggressive_mode = false;
     u64 ticks_to_destroy = 0;
@@ -115,19 +144,9 @@ void TextureCache<P>::RunGarbageCollector() {
     const auto Configure = [&](bool allow_aggressive) {
         high_priority_mode = total_used_memory >= expected_memory;
         aggressive_mode = allow_aggressive && total_used_memory >= critical_memory;
-        ticks_to_destroy = aggressive_mode ? 10ULL : high_priority_mode ? 25ULL : 50ULL;
-        if (Settings::values.kledd_gentle_gc.GetValue()) {
-            // eden-kledd: 10 frames is ~0.1 s at 100 FPS, so turning the camera away and back
-            // deletes and re-uploads the same textures (thrashing). Keep them a few seconds.
-            ticks_to_destroy = aggressive_mode ? 240ULL : high_priority_mode ? 480ULL : 900ULL;
-        }
-        if (const u32 seconds = 5U; seconds > 0) { // eden-kledd D preset: keep 5 s, locked
-            // eden-kledd: count real seconds instead of frames, so the frame rate (60 vs 120)
-            // and long pauses like the scan text don't change how long textures survive.
-            ticks_to_destroy = KleddTicksForSeconds(aggressive_mode     ? seconds
-                                                    : high_priority_mode ? seconds * 2
-                                                                         : seconds * 4);
-        }
+        // The ladder: only genuinely idle images (120 ticks) when healthy, younger
+        // under pressure. The per-image protections hold until the critical level.
+        ticks_to_destroy = aggressive_mode ? 10ULL : high_priority_mode ? 25ULL : 120ULL;
         num_iterations = aggressive_mode ? 40 : (high_priority_mode ? 20 : 10);
     };
     // Real device memory pressure, measured only when a large sparse image is up for collection.
@@ -146,33 +165,77 @@ void TextureCache<P>::RunGarbageCollector() {
         }
         --num_iterations;
         auto& image = slot_images[image_id];
-        if (True(image.flags & ImageFlagBits::IsDecoding)) {
-            return false;
+        // Images that are kept end this sweep when the budget is spent: the resumable sweep has
+        // already moved past them, and continues with the next image on a later frame.
+        if (True(image.flags & ImageFlagBits::IsDecoding) || image.eviction_pending) {
+            return num_iterations == 0;
         }
         // Large sparse images take hundreds of milliseconds to rebuild when they aren't sparse
         // resident, and are often in use again moments later (a volume the game stops sampling
         // for a few frames). Keep them while the device has room, and under real pressure until
-        // they go unused for a while.
-        // eden-kledd: part of Nomad's sparse texture fixes (lab box)
-        if (Settings::values.kledd_sparse_fixes.GetValue() &&
-            True(image.flags & ImageFlagBits::Sparse) &&
-            image.accounted_bytes >= LARGE_IMAGE_BYTES &&
+        // they go unused for a while. Large by their guest size, which is what rebuilding costs:
+        // a sparse resident one accounts only its resident pages, but binding all of it to zeros
+        // again takes the driver tens of milliseconds.
+        if (True(image.flags & ImageFlagBits::Sparse) &&
+            image.guest_size_bytes >= LARGE_IMAGE_BYTES &&
             (image.last_use_tick + LARGE_IMAGE_IDLE_FRAMES > frame_tick || !HeapPressure())) {
-            return false;
+            return num_iterations == 0;
         }
-        const bool must_download = IsDownloadable(image) && False(image.flags & ImageFlagBits::BadOverlap);
-        if ((!aggressive_mode && True(image.flags & ImageFlagBits::CostlyLoad)) || (!high_priority_mode && must_download)) {
-            return false;
+        // Not when an alias drawn to later covers it whole: its data is the surface's newest, and
+        // this image's is stale (dynamic resolution leaves an image per size behind).
+        const bool superseded =
+            std::ranges::any_of(image.aliased_images, [&](const AliasedImage& aliased) {
+                const ImageBase& other = slot_images[aliased.id];
+                return other.modification_tick > image.modification_tick &&
+                       True(other.flags & ImageFlagBits::GpuModified) &&
+                       AliasCopyCovers(image, aliased);
+            });
+        const bool must_download = IsDownloadable(image) &&
+                                   False(image.flags & ImageFlagBits::BadOverlap) && !superseded;
+        // Strong protections: costly images keep until critical, downloads until the
+        // high-priority level. This is what keeps games like Hades 2 from thrashing.
+        if ((!aggressive_mode && True(image.flags & ImageFlagBits::CostlyLoad)) ||
+            (!high_priority_mode && must_download)) {
+            return num_iterations == 0;
         }
-        Common::Kledd::GetFrameStats().gc_deleted.fetch_add(1, std::memory_order_relaxed);
-        if (must_download) {
-            Common::Kledd::GetFrameStats().gc_sync_downloads.fetch_add(1,
-                                                                      std::memory_order_relaxed);
-            auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
-            const auto copies = FullDownloadCopies(image.info);
+        VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::GcDeletions);
+        if (must_download && image.CanSplitDepthStencil()) {
+            // Depth and stencil downloaded apart (and from the scaled image when rescaled):
+            // the generic download overlaps them and, rescaled, can lose the stencil.
+            VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::GcDownloads);
+            DownloadDepthStencil(image);
+        } else if (must_download) {
+            VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::GcDownloads);
+            constexpr bool async_eviction = requires { runtime.IsTickFree(u64{}); };
+            auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes, async_eviction);
+            const ImageInfo layout = image.DownloadLayout();
+            auto copies = FullDownloadCopies(layout);
             image.DownloadMemory(map, copies);
-            runtime.Finish();
-            SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, map.mapped_span, swizzle_data_buffer);
+            GcDownload download{
+                .gpu_addr = image.gpu_addr,
+                .layout = layout,
+                .copies = std::move(copies),
+                .data = map.mapped_span,
+            };
+            if constexpr (requires { runtime.IsTickFree(u64{}); }) {
+                // Removed once the GPU is done with the download (FinishPendingEvictions), with
+                // no wait now; until then the image stays registered, so reads of its memory
+                // take the usual path.
+                image.eviction_pending = true;
+                pending_evictions.push_back(PendingEviction{
+                    .id = image_id,
+                    .serial = image.serial,
+                    .tick = runtime.CurrentTick(),
+                    .modification_tick = image.modification_tick,
+                    .last_use_tick = image.last_use_tick,
+                    .download = std::move(download),
+                    .staging = std::move(map),
+                });
+                return num_iterations == 0;
+            } else {
+                // Written to guest memory after one wait for all of them (below).
+                gc_downloads.push_back(std::move(download));
+            }
         }
         if (True(image.flags & ImageFlagBits::Tracked)) {
             UntrackImage(image, image_id);
@@ -186,53 +249,144 @@ void TextureCache<P>::RunGarbageCollector() {
             num_iterations >>= 1;
             high_priority_mode = false;
         }
-        return false;
+        return num_iterations == 0;
     };
     Configure(false);
-    // John's resumable sweep: protected images (costly, must-download, still decoding) no
-    // longer eat the budget every frame at the head of the list and block the stale images
-    // behind them; the sweep continues where it stopped on the next frame.
-    // eden-kledd: switched off, the old walk from the oldest image every frame
-    // eden-kledd v3 + Nomad lab: switchable again (default off, Melos's best run)
-    const bool resumable = Settings::values.kledd_resumable_gc.GetValue();
-    const auto sweep = [&] {
-        if (resumable) {
-            lru_cache.ForEachItemBelowResumable(frame_tick - ticks_to_destroy, Cleanup);
-        } else {
-            lru_cache.ForEachItemBelow(frame_tick - ticks_to_destroy, Cleanup);
-        }
-    };
-    sweep();
+    // The resumable sweep: each stale image is visited once and the sweep continues on
+    // later frames. No storm, no re-scanning protected images, no budget bookkeeping.
+    lru_cache.ForEachItemBelowResumable(frame_tick - ticks_to_destroy, Cleanup);
     if (total_used_memory >= critical_memory) {
         Configure(true);
-        sweep();
+        lru_cache.ForEachItemBelowResumable(frame_tick - ticks_to_destroy, Cleanup);
+    }
+    // One wait for every download of the sweep, then their data goes to guest memory in the
+    // order they were taken (the deleted images live on until the GPU is done with them).
+    if (!gc_downloads.empty()) {
+        runtime.Finish();
+        for (const GcDownload& download : gc_downloads) {
+            SwizzleImage(*gpu_memory, download.gpu_addr, download.layout, download.copies,
+                         download.data, swizzle_data_buffer);
+        }
+        gc_downloads.clear();
+    }
+}
+
+template <class P>
+void TextureCache<P>::FinishPendingEvictions() {
+    if constexpr (requires { runtime.IsTickFree(u64{}); }) {
+        std::erase_if(pending_evictions, [this](PendingEviction& pending) {
+            if (!runtime.IsTickFree(pending.tick)) {
+                return false;
+            }
+            const ImageId id = pending.id;
+            const auto release = [&] {
+                if (pending.staging) {
+                    runtime.FreeDeferredStagingBuffer(*pending.staging);
+                }
+            };
+            if (id.index >= image_serials.size() || image_serials[id.index] != pending.serial) {
+                release();
+                return true; // removed since
+            }
+            Image& image = slot_images[id];
+            image.eviction_pending = false;
+            // Used, written by the GPU or by the CPU since: kept (the collector may come back).
+            if (image.last_use_tick != pending.last_use_tick ||
+                image.modification_tick != pending.modification_tick ||
+                True(image.flags & ImageFlagBits::CpuModified)) {
+                release();
+                return true;
+            }
+            const GcDownload& download = pending.download;
+            SwizzleImage(*gpu_memory, download.gpu_addr, download.layout, download.copies,
+                         download.data, swizzle_data_buffer);
+            release();
+            if (True(image.flags & ImageFlagBits::Tracked)) {
+                UntrackImage(image, id);
+            }
+            UnregisterImage(id);
+            DeleteImage(id, image.scale_tick > frame_tick + 5);
+            return true;
+        });
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteSampled(ImageViewId id) {
+    if (!id) {
+        return;
+    }
+    const ImageViewBase& view = slot_image_views[id];
+    if (view.IsBuffer() || !view.image_id) {
+        return;
+    }
+    ImageBase& image = slot_images[view.image_id];
+    const s32 end =
+        (std::min)(view.range.base.level + view.range.extent.levels, image.info.resources.levels);
+    for (s32 level = view.range.base.level; level < end; ++level) {
+        image.levels_read_since_write |= 1U << level;
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteFeedbackRead(ImageId id, u64 serial, u64 seq, u32 levels) {
+    if (!id || id.index >= image_serials.size() || image_serials[id.index] != serial) {
+        return; // deleted since the draw
+    }
+    ImageBase& image = slot_images[id];
+    // Levels the guest wrote after the draw read them don't count.
+    for (u32 level = 0; level < MAX_MIP_LEVELS; ++level) {
+        if (((levels >> level) & 1) && seq >= image.level_write_seq[level]) {
+            image.levels_read_since_write |= 1U << level;
+        }
     }
 }
 
 template <class P>
 void TextureCache<P>::TickFrame() {
-    KleddLogLongFrame();
-    {
-        const auto now = std::chrono::steady_clock::now();
-        kledd_tick_times.emplace_back(frame_tick, now);
-        while (!kledd_tick_times.empty() &&
-               now - kledd_tick_times.front().second > std::chrono::seconds(500)) {
-            kledd_tick_times.pop_front();
-        }
-    }
+    // GPU table model: reads in the new frame prepare again (LRU touch, frame-bound state).
+    MarkAllTextureTables();
+    table_diag.frames += table_diag.enabled;
+    descriptor_tracker->NoteFrameEnd();
     // If we can obtain the memory info, use it instead of the estimate.
     if (runtime.CanReportMemoryUsage()) {
         total_used_memory = runtime.GetDeviceMemoryUsage();
     }
+    FinishPendingEvictions();
     if (total_used_memory > minimum_memory) {
         RunGarbageCollector();
+    }
+    if (VideoCore::FrameDiag::Enabled()) {
+        VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::VramMiB, total_used_memory >> 20);
     }
     sentenced_images.Tick();
     sentenced_framebuffers.Tick();
     sentenced_image_view.Tick();
     TickAsyncDecode();
     TickAsyncUnswizzle();
-    KleddRefreshWatchedPools();
+    if constexpr (requires { runtime.GetReadFeedback(); }) {
+        if (auto* const feedback = runtime.GetReadFeedback()) {
+            feedback->CoverPending();
+            feedback->Collect([this](const auto& run, u64 seq) {
+                NoteFeedbackRead(run.image, run.image_serial, seq, run.levels);
+            });
+            static auto last_log = std::chrono::steady_clock::now();
+            if (const auto now = std::chrono::steady_clock::now();
+                ReadFeedbackDiag() && now - last_log >= std::chrono::seconds(5)) {
+                last_log = now;
+                const auto stats = feedback->TakeStats();
+                LOG_INFO(HW_GPU,
+                         "Read feedback: {} draw stages ({} more shared them), {} array views "
+                         "carried, {} read, {} without slots; settled textures so far: {} read, "
+                         "{} never read | draws: {} feedback, {} plain, {} variant switches | "
+                         "export candidates {}",
+                         stats.stages, stats.shared, stats.runs, stats.runs_read,
+                         stats.ring_full, settled_read, settled_unread, stats.draws_feedback,
+                         stats.draws_plain, stats.switches, astc_export_candidates.size());
+            }
+        }
+    }
+    ExportStableAstc();
 
     runtime.TickFrame();
     ++frame_tick;
@@ -243,56 +397,6 @@ void TextureCache<P>::TickFrame() {
         }
         async_buffers_death_ring.clear();
     }
-}
-
-template <class P>
-u64 TextureCache<P>::KleddTicksForSeconds(u32 seconds) const {
-    // Frames that passed since `seconds` ago. If the history is shorter than that, keep all.
-    const auto cutoff = std::chrono::steady_clock::now() - std::chrono::seconds(seconds);
-    const auto it = std::upper_bound(
-        kledd_tick_times.begin(), kledd_tick_times.end(), cutoff,
-        [](const auto& time, const auto& entry) { return time < entry.second; });
-    if (it == kledd_tick_times.begin()) {
-        return frame_tick;
-    }
-    const u64 tick_then = std::prev(it)->first;
-    return frame_tick - (std::min)(tick_then, frame_tick);
-}
-
-template <class P>
-void TextureCache<P>::KleddLogLongFrame() {
-    auto& s = Common::Kledd::GetFrameStats();
-    const auto take = [](auto& counter) { return counter.exchange(0, std::memory_order_relaxed); };
-    const u32 created = take(s.images_created);
-    const u32 deleted = take(s.images_deleted);
-    const u32 gc_deleted = take(s.gc_deleted);
-    const u32 gc_sync = take(s.gc_sync_downloads);
-    const u32 join_dropped = take(s.join_dropped_gpu);
-    const u32 uploads = take(s.uploads);
-    const u64 upload_bytes = take(s.upload_bytes);
-    const u32 decodes = take(s.async_decodes);
-    const u32 unswizzles = take(s.async_unswizzles);
-    const u32 gfx_pipelines = take(s.graphics_pipelines);
-    const u32 cmp_pipelines = take(s.compute_pipelines);
-
-    const auto now = std::chrono::steady_clock::now();
-    const auto last = std::exchange(kledd_last_frame, now);
-    if (!Settings::values.kledd_frame_log.GetValue() ||
-        last == std::chrono::steady_clock::time_point{}) {
-        return;
-    }
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count();
-    if (ms < 50) {
-        return;
-    }
-    constexpr u64 MiB = 1024 * 1024;
-    LOG_INFO(HW_GPU,
-             "[Kledd] long frame {} ms | images new {} deleted {} (gc {}, gc sync downloads {}, "
-             "join drops {}) | uploads {} ({} MiB) async decode {} unswizzle {} | pipelines "
-             "built gfx {} compute {} | texture memory {}/{}/{} MiB (used/expected/critical)",
-             ms, created, deleted, gc_deleted, gc_sync, join_dropped, uploads, upload_bytes / MiB,
-             decodes, unswizzles, gfx_pipelines, cmp_pipelines, total_used_memory / MiB,
-             expected_memory / MiB, critical_memory / MiB);
 }
 
 template <class P>
@@ -318,15 +422,94 @@ void TextureCache<P>::MarkModification(ImageId id) noexcept {
 }
 
 template <class P>
+void TextureCache<P>::ReplacePendingCompressed() {
+    if constexpr (requires(Image& image) { image.KeepReadableWhileBound(); }) {
+        for (const ImageId id : uncompress_pending) {
+            Image& image = slot_images[id];
+            if (image.KeepReadableWhileBound()) {
+                NoteWriteRecorded(image, "uncompressed for reads while bound");
+                InvalidateScale(image);
+            }
+        }
+    }
+    uncompress_pending.clear();
+}
+
+template <class P>
 void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compute, bool blacklist) {
+    if (!uncompress_pending.empty()) {
+        ReplacePendingCompressed();
+    }
     bool has_blacklisted = false;
     do {
         has_deleted_images = false;
         if (blacklist) {
             has_blacklisted = false;
         }
+        ImageViewId previous{};
         for (ImageViewInOut& view : views) {
+            if (view.copy_previous) {
+                view.id = previous;
+                continue;
+            }
             view.id = VisitImageView(view.index, compute);
+            if (!view.logical_ok || (compute && !view.storage)) {
+                // A binding that can't read part of a larger image gets the texture's own.
+                const ImageViewId logical_id = view.id;
+                view.id = ExactImageView(view.id);
+                if (view.id != logical_id && VideoCore::FrameDiag::Enabled()) {
+                    // Which bindings fall back, each kind logged at its 1st, 10th, 100th... time.
+                    const ImageViewBase& exact = slot_image_views[view.id];
+                    static std::map<std::tuple<bool, u32, u32, u32, u32>, u64> fallbacks;
+                    const std::tuple key{compute, static_cast<u32>(exact.format), exact.size.width,
+                                         exact.size.height, u32{view.logical_reason}};
+                    const u64 count = ++fallbacks[key];
+                    if (fallbacks.size() < 256 && (count == 1 || count == 10 || count == 100 ||
+                                                   count == 1000 || count == 10000)) {
+                        LOG_INFO(HW_GPU,
+                                 "Surface model fallback (x{}): {} binding (reason {:x}: textures 1 "
+                                 "array, 2 not 2D, 4 MSAA, 8 stage; 0x80 image binding, 0x40 "
+                                 "storage, 0x10 array, low bits type) reads format {} {}x{} "
+                                 "through an image of its own",
+                                 count, compute ? "compute" : "graphics", view.logical_reason,
+                                 exact.format, exact.size.width, exact.size.height);
+                    }
+                }
+            }
+            if (view.storage && view.blacklist && view.id && view.id != NULL_IMAGE_VIEW_ID &&
+                IsSurfaceModelEnabled()) {
+                // Written by the shader (a 3D volume a compute pass fills): texture views decided
+                // on smaller images of its surface are decided again (as for render targets).
+                const ImageId written_id = slot_image_views[view.id].image_id;
+                if (!slot_images[written_id].aliased_images.empty()) {
+                    DropSurfaceOwnViews(written_id);
+                    if (has_deleted_images) {
+                        continue;
+                    }
+                }
+            }
+            if constexpr (requires(Image& image) { image.AddStorageUsage(); }) {
+                if (view.storage && view.id && view.id != NULL_IMAGE_VIEW_ID) {
+                    Image& image = slot_images[slot_image_views[view.id].image_id];
+                    if (image.AddStorageUsage()) {
+                        // Its contents are copied into the new host image by work recorded now:
+                        // a readback must not run apart from it (CanDownloadApart).
+                        NoteWriteRecorded(image, "storage usage upgrade");
+                        // Its views were made on the replaced host image: drop them and resolve
+                        // again (has_deleted_images).
+                        static u64 added = 0;
+                        if (++added <= 64) {
+                            LOG_INFO(HW_GPU, "Storage usage added to a render target: {}x{} {}",
+                                     image.info.size.width, image.info.size.height,
+                                     image.info.format);
+                        }
+                        InvalidateScale(image);
+                        view.id = {};
+                        continue;
+                    }
+                }
+            }
+            previous = view.id;
             if (blacklist) {
                 if (view.blacklist && view.id != NULL_IMAGE_VIEW_ID) {
                     const ImageViewBase& image_view = slot_image_views[view.id];
@@ -340,15 +523,183 @@ void TextureCache<P>::FillImageViews(std::span<ImageViewInOut> views, bool compu
 }
 
 template <class P>
+bool TextureCache<P>::DepthWrittenInPass() const noexcept {
+    if constexpr (requires { runtime.RenderPassEnds(); }) {
+        return depth_clear_unseen || depth_write_pass == runtime.RenderPassEnds();
+    }
+    return true;
+}
+
+template <class P>
+bool TextureCache<P>::SamplesBoundAttachment(std::span<const ImageViewInOut> views) const {
+    if (rt_active_mask == 0) {
+        return false;
+    }
+    const u32 depth_bit = 1u << NUM_RT;
+    for (const auto& view : views) {
+        if (!view.id || view.id == NULL_IMAGE_VIEW_ID) {
+            continue;
+        }
+        const ImageId image_id = slot_image_views[view.id].image_id;
+        for (size_t i = 0; i < NUM_RT; ++i) {
+            if ((rt_active_mask & (1u << i)) && image_id == rt_image_id[i]) {
+                return true;
+            }
+        }
+        if ((rt_active_mask & depth_bit) && image_id == rt_depth_image_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <class P>
+bool TextureCache<P>::DeferTextureBarrier() {
+    if constexpr (requires { runtime.RenderPassEnds(); }) {
+        // Draws reading through the GPU texture table are seen through their headers
+        // (TableReadsBoundAttachment).
+        if (!Settings::values.barrier_feedback_loops.GetValue()) {
+            return false;
+        }
+        texture_barrier_pass = runtime.RenderPassEnds();
+        return true;
+    }
+    return false;
+}
+
+template <class P>
+void TextureCache<P>::NoteDrawDepthStencilWrite(bool writes) noexcept {
+    if constexpr (requires { runtime.RenderPassEnds(); }) {
+        if (writes) {
+            depth_write_pass = runtime.RenderPassEnds();
+        }
+    }
+}
+
+template <class P>
 void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
+    CheckFeedbackLoopImpl(views);
+    NoteColorTargetReads(views);
+    if constexpr (requires { runtime.RenderPassEnds(); }) {
+        // A deferred texture barrier of this render pass, before the first draw that samples
+        // what the earlier ones may have written.
+        if (texture_barrier_pass == runtime.RenderPassEnds() &&
+            (SamplesBoundAttachment(views) || TableReadsBoundAttachment())) {
+            runtime.BarrierFeedbackLoop();
+            depth_clear_unseen = false;
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteColorTargetReads(std::span<const ImageViewInOut> views) {
+    if constexpr (requires(Image& image) { image.KeepReadableWhileBound(); }) {
+        feedback_read_this_draw = false;
+        feedback_read_slots = 0;
+        const u32 color_mask = rt_active_mask & ((1u << NUM_RT) - 1);
+        if (color_mask == 0) {
+            return;
+        }
+        bool found = false;
+        const auto note = [&](ImageViewId id) {
+            if (!id || id == NULL_IMAGE_VIEW_ID) {
+                return;
+            }
+            const ImageViewBase& read_view = slot_image_views[id];
+            const ImageId image_id = read_view.image_id;
+            for (size_t i = 0; i < NUM_RT; ++i) {
+                if ((color_mask & (1u << i)) == 0 || rt_image_id[i] != image_id) {
+                    continue;
+                }
+                // Only a view including a subresource being rendered can read it: a view of
+                // other levels or layers only (mip chain generation) reads separate
+                // subresources. A view including it may or may not read it (which texels a
+                // shader reads isn't known), so it counts as a read.
+                const ImageViewId target_id = render_targets.color_buffer_ids[i];
+                if (target_id && target_id != NULL_IMAGE_VIEW_ID) {
+                    const SubresourceRange& a = read_view.range;
+                    const SubresourceRange& b = slot_image_views[target_id].range;
+                    const bool levels = a.base.level < b.base.level + b.extent.levels &&
+                                        b.base.level < a.base.level + a.extent.levels;
+                    const bool layers = a.base.layer < b.base.layer + b.extent.layers &&
+                                        b.base.layer < a.base.layer + a.extent.layers;
+                    if (!levels || !layers) {
+                        continue;
+                    }
+                }
+                feedback_read_slots |= 1u << i;
+                Image& image = slot_images[image_id];
+                if constexpr (requires { image.HasFeedbackLoopUsage(); }) {
+                    if (image.HasFeedbackLoopUsage()) {
+                        // Rendered in the feedback loop layout until the targets change: later
+                        // draws of the pass write what this one read (a new pass first).
+                        feedback_rt_mask |= 1u << i;
+                        feedback_read_this_draw = true;
+                        continue;
+                    }
+                }
+                if (!image.read_while_attached) {
+                    image.read_while_attached = true;
+                    uncompress_pending.push_back(image_id);
+                    found = true;
+                    // Later images of the surface (other sizes, recreations) start uncompressed.
+                    const bool new_surface =
+                        uncompressed_surfaces.insert(SurfaceKey(image.gpu_addr, image.info.format))
+                            .second;
+                    static u64 replaced = 0;
+                    ++replaced;
+                    if (new_surface && uncompressed_surfaces.size() <= 256) {
+                        LOG_INFO(HW_GPU,
+                                 "Render target sampled while bound: {}x{} {} ({} levels, {} "
+                                 "layers) at {:#x} kept uncompressed ({} surfaces, {} images "
+                                 "replaced so far)",
+                                 image.info.size.width, image.info.size.height,
+                                 image.info.format, image.info.resources.levels,
+                                 image.info.resources.layers, image.gpu_addr,
+                                 uncompressed_surfaces.size(), replaced);
+                    } else if (!new_surface && (replaced & (replaced - 1)) == 0) {
+                        LOG_INFO(HW_GPU,
+                                 "Render target sampled while bound: image {}x{} {} of a known "
+                                 "surface replaced ({} images replaced so far)",
+                                 image.info.size.width, image.info.size.height,
+                                 image.info.format, replaced);
+                    }
+                }
+                return;
+            }
+        };
+        for (const ImageViewInOut& view : views) {
+            if (!view.storage) {
+                note(view.id);
+            }
+        }
+        for (const u32 index : table_reads) {
+            note(channel_state->graphics_image_table.entries[index].table_view);
+        }
+        if (found) {
+            // This draw still reads the image as it is: earlier draws' writes are made visible
+            // (and decompressed for reading) by the barrier. The image is replaced before the
+            // next draw resolves its textures (ReplacePendingCompressed), when no resolved view
+            // of it is in use: with feedback loop usage (later passes sampling it render it in
+            // the feedback loop layout), or storage usage without the extension.
+            runtime.BarrierFeedbackLoop();
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::CheckFeedbackLoopImpl(std::span<const ImageViewInOut> views) {
     if (!Settings::values.barrier_feedback_loops.GetValue()) {
         return;
     }
 
     if (render_targets_serial == last_feedback_loop_serial &&
         texture_bindings_serial == last_feedback_texture_serial) {
-        if (last_feedback_loop_result) {
+        // Only when depth was written since the render pass began (ending it is the barrier):
+        // draws that only read it need no barrier each.
+        if (last_feedback_loop_result && DepthWrittenInPass()) {
             runtime.BarrierFeedbackLoop();
+            depth_clear_unseen = false;
         }
         return;
     }
@@ -398,8 +749,9 @@ void TextureCache<P>::CheckFeedbackLoop(std::span<const ImageViewInOut> views) {
     last_feedback_loop_serial = render_targets_serial;
     last_feedback_texture_serial = texture_bindings_serial;
     last_feedback_loop_result = requires_barrier;
-    if (requires_barrier) {
+    if (requires_barrier && DepthWrittenInPass()) {
         runtime.BarrierFeedbackLoop();
+        depth_clear_unseen = false;
     }
 }
 
@@ -410,15 +762,187 @@ typename P::Sampler* TextureCache<P>::GetSampler(u32 index, bool compute) {
 
 template <class P>
 SamplerId TextureCache<P>::GetSamplerId(u32 index, bool compute) {
+    bool trusted = false;
+    if (compute) {
+        return ResolveSamplerId(index, true, trusted);
+    }
+    auto& table = channel_state->graphics_sampler_table;
+    if (index > table.current_limit) {
+        return ResolveSamplerId(index, false, trusted);
+    }
+    const bool flagged = table.NeedsAttention(index);
+    const SamplerId model = table.entries[index].model_id;
+    const SamplerId id = ResolveSamplerId(index, false, trusted);
+    if (!flagged) {
+        if (verify_model) {
+            ++model_checks;
+            if (id != model) {
+                NoteModelMismatch(true, index, model.index, id.index);
+            }
+        }
+    } else {
+        if (trusted) {
+            table.ClearAttention(index);
+            table.entries[index].model_id = id;
+        }
+        // The slot map follows every resolution of a flagged entry: an untrusted one stays
+        // flagged and is resolved again by the next draw that reads it.
+        if constexpr (requires { runtime.gpu_table; }) {
+            if (runtime.gpu_table) {
+                const u32 base = runtime.TableSamplerBase(id, slot_samplers[id]);
+                runtime.gpu_table->SetSamplerEntry(current_channel_id, index,
+                                                   base == runtime.gpu_table->NO_SLOT ? 0 : base);
+            }
+        }
+    }
+    return id;
+}
+
+template <class P>
+void TextureCache<P>::TableDepthReads(std::vector<std::pair<u32, ImageViewId>>& out) const {
+    out.clear();
+    const ImageId depth_image = ActiveDepthImage();
+    if (!depth_image || depth_image.index >= image_states.size()) {
+        return;
+    }
+    const ImageState& state = image_states[depth_image.index];
+    if (state.num_referrers == 0 && !state.referrers_overflow) {
+        // No texture header resolved to it (AddReferrer), so no read can be of it.
+        return;
+    }
+    const auto& table = channel_state->graphics_image_table;
+    for (const u32 index : table_reads) {
+        const ImageViewId id = table.entries[index].table_view;
+        if (!id || id == render_targets.depth_buffer_id ||
+            slot_image_views[id].image_id != depth_image) {
+            continue;
+        }
+        if (std::ranges::find(out, index, &std::pair<u32, ImageViewId>::first) == out.end()) {
+            out.emplace_back(index, id);
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::TableImageReads(ImageId image_id,
+                                      std::vector<std::pair<u32, ImageViewId>>& out) const {
+    out.clear();
+    if (!image_id || image_id.index >= image_states.size()) {
+        return;
+    }
+    const ImageState& state = image_states[image_id.index];
+    if (state.num_referrers == 0 && !state.referrers_overflow) {
+        return; // no texture header resolved to it (AddReferrer)
+    }
+    const auto& table = channel_state->graphics_image_table;
+    for (const u32 index : table_reads) {
+        const ImageViewId id = table.entries[index].table_view;
+        if (!id || slot_image_views[id].image_id != image_id) {
+            continue;
+        }
+        if (std::ranges::find(out, index, &std::pair<u32, ImageViewId>::first) == out.end()) {
+            out.emplace_back(index, id);
+        }
+    }
+}
+
+template <class P>
+bool TextureCache<P>::TableReadsBoundAttachment() const {
+    if (rt_active_mask == 0 || table_reads.empty()) {
+        return false;
+    }
+    // The bound images any texture header resolved to (AddReferrer): only those can be read.
+    boost::container::static_vector<ImageId, NUM_RT + 1> images;
+    const auto add = [&](ImageId id) {
+        if (id && id.index < image_states.size()) {
+            const ImageState& state = image_states[id.index];
+            if (state.num_referrers != 0 || state.referrers_overflow) {
+                images.push_back(id);
+            }
+        }
+    };
+    for (size_t i = 0; i < NUM_RT; ++i) {
+        if (rt_active_mask & (1u << i)) {
+            add(rt_image_id[i]);
+        }
+    }
+    if (rt_active_mask & (1u << NUM_RT)) {
+        add(rt_depth_image_id);
+    }
+    if (images.empty()) {
+        return false;
+    }
+    const auto& table = channel_state->graphics_image_table;
+    for (const u32 index : table_reads) {
+        const ImageViewId id = table.entries[index].table_view;
+        if (id && id != NULL_IMAGE_VIEW_ID &&
+            std::ranges::find(images, slot_image_views[id].image_id) != images.end()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <class P>
+std::optional<u32> TextureCache<P>::TablePublish() {
+    if constexpr (requires { runtime.gpu_table; }) {
+        const u32 null_texture = runtime.TableTextureEntry(
+            NULL_IMAGE_VIEW_ID, slot_image_views[NULL_IMAGE_VIEW_ID],
+            slot_image_views[NULL_IMAGE_VIEW_ID], false,
+            [this](SamplerId sampler_id) -> Sampler& { return slot_samplers[sampler_id]; });
+        const u32 null_base = runtime.TableSamplerBase(NULL_SAMPLER_ID,
+                                                       slot_samplers[NULL_SAMPLER_ID]);
+        const u32 null_sampler = null_base == runtime.gpu_table->NO_SLOT ? 0 : null_base;
+        const u32 texture_limit = channel_state->graphics_image_table.current_limit;
+        const u32 sampler_limit = channel_state->graphics_sampler_table.current_limit;
+        const auto publish = [&] {
+            return runtime.gpu_table->Publish(CurrentChannelId(), texture_limit, sampler_limit,
+                                              null_texture, null_sampler, runtime.CurrentTick());
+        };
+        if (const auto version = publish()) {
+            return version;
+        }
+        // The map buffer is full of versions the GPU may still read: wait for them.
+        runtime.CollectTable(true);
+        return publish();
+    } else {
+        return std::nullopt;
+    }
+}
+
+template <class P>
+void TextureCache<P>::NoteModelMismatch(bool sampler, u32 index, u32 model, u32 actual) {
+    ++model_mismatches;
+    static u32 logged = 0;
+    if (logged++ < 50) {
+        LOG_WARNING(HW_GPU, "GPU table model: {} header {} holds {} but resolves to {}",
+                    sampler ? "sampler" : "texture", index, model, actual);
+    }
+}
+
+template <class P>
+SamplerId TextureCache<P>::ResolveSamplerId(u32 index, bool compute, bool& trusted) {
     auto& table = compute ? channel_state->compute_sampler_table : channel_state->graphics_sampler_table;
     if (index > table.current_limit) {
         LOG_DEBUG(HW_GPU, "Invalid sampler index={}", index);
         return NULL_SAMPLER_ID;
     }
+    const bool diag = table_diag.enabled && !compute;
+    const bool same_generation = diag && table.entries[index].generation == table.generation;
     auto const [entry, is_new] = table.Read(*gpu_memory, index);
+    if (diag) {
+        ++table_diag.tsc_reads;
+        if (is_new && same_generation) {
+            ++table_diag.tsc_content_changes;
+            table_diag.draw_saw_change = true;
+        }
+        MarkTableDiagUse(table_diag.used_tsc, index);
+    }
     if (is_new) {
+        ++descriptor_entry_changes;
         entry.id = FindSampler(entry.descriptor, compute);
     }
+    trusted = entry.header_epoch != 0;
     return entry.id;
 }
 
@@ -433,15 +957,86 @@ typename P::Sampler& TextureCache<P>::GetSampler(SamplerId id) noexcept {
 }
 
 template <class P>
+void TextureCache<P>::DescriptorCacheInvalidated(bool sampler) {
+    ++(sampler ? sampler_invalidations : header_invalidations);
+    for (size_t c : active_channel_ids) {
+        auto& channel_info = channel_storage[c];
+        if (sampler) {
+            channel_info.graphics_sampler_table.InvalidateHeaders();
+            channel_info.compute_sampler_table.InvalidateHeaders();
+        } else {
+            channel_info.graphics_image_table.InvalidateHeaders();
+            channel_info.compute_image_table.InvalidateHeaders();
+        }
+    }
+}
+
+template <class P>
+typename TextureCache<P>::DescriptorTableStats TextureCache<P>::TakeDescriptorTableStats() {
+    DescriptorTableStats stats{};
+    for (size_t c : active_channel_ids) {
+        auto& channel_info = channel_storage[c];
+        auto& tic = channel_info.graphics_image_table;
+        auto& tsc = channel_info.graphics_sampler_table;
+        stats.tic_memory_reads += std::exchange(tic.memory_reads, 0);
+        stats.tic_trusted_reads += std::exchange(tic.trusted_reads, 0);
+        stats.tsc_memory_reads += std::exchange(tsc.memory_reads, 0);
+        stats.tsc_trusted_reads += std::exchange(tsc.trusted_reads, 0);
+        stats.remaps += std::exchange(tic.remaps, 0) + std::exchange(tsc.remaps, 0);
+    }
+    stats.page_writes = std::exchange(descriptor_tracker->page_writes, 0);
+    stats.prepared_reads = std::exchange(prepared_reads, 0);
+    stats.model_checks = std::exchange(model_checks, 0);
+    stats.model_mismatches = std::exchange(model_mismatches, 0);
+    stats.model_flagged = std::exchange(model_flagged, 0);
+    stats.model_cleared = std::exchange(model_cleared, 0);
+    stats.model_mapping_changes = std::exchange(model_mapping_changes, 0);
+    for (size_t c : active_channel_ids) {
+        auto& channel_info = channel_storage[c];
+        stats.trusted_mismatches +=
+            std::exchange(channel_info.graphics_image_table.trusted_mismatches, 0) +
+            std::exchange(channel_info.graphics_sampler_table.trusted_mismatches, 0);
+    }
+    stats.unprepared_reads = std::exchange(unprepared_reads, 0);
+    stats.header_invalidations = std::exchange(header_invalidations, 0);
+    stats.sampler_invalidations = std::exchange(sampler_invalidations, 0);
+    stats.tracked_pages = descriptor_tracker->tracked;
+    return stats;
+}
+
+template <class P>
 void TextureCache<P>::SynchronizeDescriptors(bool compute) {
+    const std::pair<u64, u64> mapping{gpu_memory->MappingGeneration(),
+                                      device_memory.MappingGeneration()};
+    // GPU table model: a BCn fill failing makes its image's entries need the full path.
+    if (const u64 failures = BcnFillFailures().load(std::memory_order_acquire);
+        failures != seen_fill_failures) {
+        seen_fill_failures = failures;
+        MarkAllTextureTables();
+    }
+    // A header whose texture memory wasn't mapped resolves to no view, and to one once it is:
+    // mapping changes make those entries need the full path. Entries with a view are flagged
+    // through their image: a GPU remap of its memory marks it (UnmapGPUMemory ->
+    // ImageNeedsCheck), an unmap deletes it (Invalidate).
+    if (mapping != model_mapping) {
+        model_mapping = mapping;
+        for (const size_t c : active_channel_ids) {
+            channel_storage[c].graphics_image_table.MarkUnresolvedAttention();
+        }
+        ++model_mapping_changes;
+    }
+    // Compute launches carry their cache invalidations in the launch descriptor (not decoded):
+    // their tables are read on every use.
+    const std::shared_ptr<DescriptorTableTracker> no_tracker;
+    const auto& graphics_tracker = header_tracking ? descriptor_tracker : no_tracker;
     if (compute) {
         const bool linked_tsc = kepler_compute->launch_description.linked_tsc;
         const u32 tic_limit = kepler_compute->regs.tic.limit;
         const u32 tsc_limit = linked_tsc ? tic_limit : kepler_compute->regs.tsc.limit;
         bool bindings_changed = false;
-        if (channel_state->compute_sampler_table.Synchronize(kepler_compute->regs.tsc.Address(), tsc_limit))
+        if (channel_state->compute_sampler_table.Synchronize(*gpu_memory, kepler_compute->regs.tsc.Address(), tsc_limit, mapping, no_tracker, false))
             bindings_changed = true;
-        if (channel_state->compute_image_table.Synchronize(kepler_compute->regs.tic.Address(), tic_limit))
+        if (channel_state->compute_image_table.Synchronize(*gpu_memory, kepler_compute->regs.tic.Address(), tic_limit, mapping, no_tracker, false))
             bindings_changed = true;
         if (bindings_changed) {
             ++texture_bindings_serial;
@@ -451,9 +1046,9 @@ void TextureCache<P>::SynchronizeDescriptors(bool compute) {
         const u32 tic_limit = maxwell3d->regs.tex_header.limit;
         const u32 tsc_limit = linked_tsc ? tic_limit : maxwell3d->regs.tex_sampler.limit;
         bool bindings_changed = false;
-        if (channel_state->graphics_sampler_table.Synchronize(maxwell3d->regs.tex_sampler.Address(), tsc_limit))
+        if (channel_state->graphics_sampler_table.Synchronize(*gpu_memory, maxwell3d->regs.tex_sampler.Address(), tsc_limit, mapping, graphics_tracker, header_tracking))
             bindings_changed = true;
-        if (channel_state->graphics_image_table.Synchronize(maxwell3d->regs.tex_header.Address(), tic_limit))
+        if (channel_state->graphics_image_table.Synchronize(*gpu_memory, maxwell3d->regs.tex_header.Address(), tic_limit, mapping, graphics_tracker, header_tracking))
             bindings_changed = true;
         if (bindings_changed) {
             ++texture_bindings_serial;
@@ -559,15 +1154,20 @@ bool TextureCache<P>::RescaleRenderTargets() {
 
 template <class P>
 void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
+    preparing_clear = is_clear; // only read while write_source is RenderTarget, i.e. in here
     using namespace VideoCommon::Dirty;
     auto& flags = maxwell3d->dirty.flags;
     if (!flags[Dirty::RenderTargets]) {
         for (size_t index = 0; index < NUM_RT; ++index) {
             ImageViewId& color_buffer_id = render_targets.color_buffer_ids[index];
-            PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));
+            write_source = WriteSource::RenderTarget;
+            PrepareImageView(color_buffer_id, true, is_clear && ClearOverwrites(color_buffer_id, index));
+            write_source = WriteSource::Unknown;
         }
         const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
-        PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
+        write_source = WriteSource::RenderTarget;
+        PrepareImageView(depth_buffer_id, true, is_clear && ClearOverwrites(depth_buffer_id, std::nullopt));
+        write_source = WriteSource::Unknown;
         return;
     }
 
@@ -581,11 +1181,15 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
 
     for (size_t index = 0; index < NUM_RT; ++index) {
         ImageViewId& color_buffer_id = render_targets.color_buffer_ids[index];
-        PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));
+        write_source = WriteSource::RenderTarget;
+        PrepareImageView(color_buffer_id, true, is_clear && ClearOverwrites(color_buffer_id, index));
+        write_source = WriteSource::Unknown;
     }
     const ImageViewId depth_buffer_id = render_targets.depth_buffer_id;
 
-    PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));
+    write_source = WriteSource::RenderTarget;
+    PrepareImageView(depth_buffer_id, true, is_clear && ClearOverwrites(depth_buffer_id, std::nullopt));
+    write_source = WriteSource::Unknown;
 
     rt_active_mask = 0;
     rt_image_id = {};
@@ -619,6 +1223,11 @@ void TextureCache<P>::UpdateRenderTargets(bool is_clear) {
 
     if (render_targets != previous_render_targets) {
         ++render_targets_serial;
+        feedback_rt_mask = 0;
+        if (table_diag.enabled) {
+            table_diag.alias_flush_rt_change += table_diag.pending_alias_rt_change.size();
+            table_diag.pending_alias_rt_change.clear();
+        }
     }
 
     flags[Dirty::DepthBiasGlobal] = true;
@@ -637,23 +1246,172 @@ typename P::Framebuffer* TextureCache<P>::GetFramebuffer() {
 
 template <class P>
 ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
+    bool trusted = false;
+    if (compute) {
+        return ResolveImageView(index, true, trusted);
+    }
+    auto& table = channel_state->graphics_image_table;
+    if (index > table.current_limit) {
+        return ResolveImageView(index, false, trusted);
+    }
+    const bool flagged = table.NeedsAttention(index);
+    const ImageViewId model = table.entries[index].model_id;
+    const ImageViewId id = ResolveImageView(index, false, trusted);
+    if (!flagged) {
+        if (verify_model) {
+            ++model_checks;
+            if (id != model) {
+                NoteModelMismatch(false, index, model.index, id.index);
+            }
+        }
+    } else {
+        ++model_flagged;
+        if (trusted) {
+            table.ClearAttention(index);
+            table.SetResolvedToNothing(index, id == NULL_IMAGE_VIEW_ID);
+            table.entries[index].model_id = id;
+            ++model_cleared;
+        }
+        // The slot map follows every resolution of a flagged entry (see GetSamplerId).
+        if constexpr (requires { runtime.gpu_table; }) {
+            if (runtime.gpu_table) {
+                const u32 entry = runtime.TableTextureEntry(
+                    id, slot_image_views[id], slot_image_views[NULL_IMAGE_VIEW_ID],
+                    IsRescaling(slot_image_views[id]),
+                    [this](SamplerId sampler_id) -> Sampler& { return slot_samplers[sampler_id]; });
+                runtime.gpu_table->SetTextureEntry(current_channel_id, index, entry);
+                table.entries[index].table_view = id;
+                if (trusted) {
+                    table.entries[index].table_slot =
+                        runtime.gpu_table->EntrySlot(entry);
+                }
+            }
+        }
+    }
+    return id;
+}
+
+template <class P>
+ImageViewId TextureCache<P>::ResolveImageView(u32 index, bool compute, bool& trusted) {
     auto& table = compute ? channel_state->compute_image_table : channel_state->graphics_image_table;
     if (index > table.current_limit) {
         LOG_DEBUG(HW_GPU, "Invalid image view index={}", index);
         return NULL_IMAGE_VIEW_ID;
     }
+    const bool diag = table_diag.enabled && !compute;
+    const bool timing = diag && table_diag.timing;
+    using DiagClock = std::chrono::steady_clock;
+    const auto diag_ns = [](DiagClock::time_point& since) {
+        const auto now = DiagClock::now();
+        const u64 ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - since).count());
+        since = now;
+        return ns;
+    };
+    DiagClock::time_point diag_since = timing ? DiagClock::now() : DiagClock::time_point{};
+    const bool same_generation = diag && table.entries[index].generation == table.generation;
+    const ImageViewId previous_id = diag ? table.entries[index].id : ImageViewId{};
     auto const [entry, is_new] = table.Read(*gpu_memory, index);
-    if (is_new) {
-        entry.id = NULL_IMAGE_VIEW_ID;
-        if (IsValidEntry(*gpu_memory, entry.descriptor)) {
-            const auto [pair, is_new_tc] = channel_state->image_views.try_emplace(entry.descriptor);
-            if (is_new_tc)
-                pair->second = CreateImageView(entry.descriptor);
-            entry.id = pair->second;
+    if (diag) {
+        ++table_diag.tic_reads;
+        if (is_new) {
+            if (same_generation) {
+                ++table_diag.tic_content_changes;
+                table_diag.draw_saw_change = true;
+            } else {
+                ++table_diag.tic_generation_misses;
+            }
+        }
+        MarkTableDiagUse(table_diag.used_tic, index);
+    }
+    if (timing) {
+        ++table_diag.timed_elements;
+        table_diag.tic_read_ns += diag_ns(diag_since);
+    }
+    if (use_image_states && !is_new && entry.image_slot < image_states.size()) {
+        // Unchanged entry: nothing to do while no event touched its image since a read that
+        // prepared it this frame (refresh, aliases, LRU, sampled levels all done then).
+        const ImageState& state = image_states[entry.image_slot];
+        if (!state.needs_check && state.prepared_frame == frame_tick &&
+            (state.levels_sampled & entry.level_mask) == entry.level_mask &&
+            (state.fill_failed == nullptr || !state.fill_failed->load(std::memory_order_acquire))) {
+            ++prepared_reads;
+            trusted = entry.header_epoch != 0;
+            return entry.id;
         }
     }
-    if (entry.id != NULL_IMAGE_VIEW_ID)
+    if (is_new) {
+        ++descriptor_entry_changes;
+        entry.image_slot = ~0U;
+        entry.id = NULL_IMAGE_VIEW_ID;
+        if (IsValidEntry(*gpu_memory, entry.descriptor)) {
+            const auto it = channel_state->image_views.find(entry.descriptor);
+            if (it != channel_state->image_views.end()) {
+                entry.id = it->second;
+            } else {
+                entry.id = channel_state->image_views.emplace(entry.descriptor,
+                                                              CreateImageView(entry.descriptor))
+                               .first->second;
+            }
+        }
+        if (diag && previous_id && entry.id != previous_id) {
+            ++table_diag.view_changes;
+        }
+    }
+    if (timing) {
+        table_diag.view_lookup_ns += diag_ns(diag_since);
+    }
+    if (entry.id != NULL_IMAGE_VIEW_ID) {
+        ++unprepared_reads;
+        u32 level_mask = 0;
+        if (const ImageViewBase& view = slot_image_views[entry.id]; !view.IsBuffer()) {
+            Image& image = slot_images[view.image_id];
+            const s32 end = (std::min)(view.range.base.level + view.range.extent.levels,
+                                       image.info.resources.levels);
+            for (s32 level = view.range.base.level; level < end; ++level) {
+                level_mask |= 1U << level;
+            }
+            image.levels_sampled_since_write |= level_mask;
+            if (diag) {
+                table_diag.dirty_prepares += True(image.flags & ImageFlagBits::CpuModified);
+                table_diag.alias_syncs += !image.aliased_images.empty();
+            }
+        }
+        if (timing) {
+            table_diag.mark_ns += diag_ns(diag_since);
+        }
+        const bool deleted_before = has_deleted_images;
+        has_deleted_images = false;
         PrepareImageView(entry.id, false, false);
+        if (timing) {
+            table_diag.prepare_ns += diag_ns(diag_since);
+        }
+        // Prepared (refreshed, aliases synced, touched this frame): later reads of the entry
+        // skip all this until an event touches the image (ImageNeedsCheck).
+        if (!has_deleted_images) {
+            const ImageViewBase& view = slot_image_views[entry.id];
+            if (!view.IsBuffer()) {
+                const Image& image = slot_images[view.image_id];
+                if (False(image.flags & ImageFlagBits::CpuModified) && !image.bcn_replace) {
+                    ImageState& state = image_states[view.image_id.index];
+                    state.prepared_frame = frame_tick;
+                    state.levels_sampled = image.levels_sampled_since_write;
+                    state.needs_check = false;
+                    state.fill_failed = image.bcn_fill_failed.get();
+                    entry.image_slot = view.image_id.index;
+                    entry.level_mask = level_mask;
+                    trusted = entry.header_epoch != 0;
+                    if (!compute) {
+                        AddReferrer(state, index);
+                    }
+                }
+            }
+        }
+        has_deleted_images |= deleted_before;
+    } else {
+        // No view: nothing to prepare.
+        trusted = entry.header_epoch != 0;
+    }
     return entry.id;
 }
 
@@ -675,7 +1433,94 @@ FramebufferId TextureCache<P>::GetFramebufferId(const RenderTargets& key) {
 }
 
 template <class P>
+bool TextureCache<P>::AccelerateVic(const Tegra::Host1x::VicGpuJob& job,
+                                    const std::function<bool(std::span<Image*>)>& render) {
+    if (!channel_state || !gpu_memory) return false;
+    std::vector<ImageId> targets;
+    for (const auto& output : job.targets) {
+        const PixelFormat format = output.components == 1 ? PixelFormat::R8_UNORM :
+                                   output.components == 2 ? PixelFormat::R8G8_UNORM : PixelFormat::A8B8G8R8_UNORM;
+        const auto eligible = [&](const Image& image) {
+            const auto& i = image.info;
+            const bool rgba = output.components == 4 &&
+                (i.format == PixelFormat::A8B8G8R8_UNORM || i.format == PixelFormat::B8G8R8A8_UNORM ||
+                 i.format == PixelFormat::A8B8G8R8_SRGB || i.format == PixelFormat::B8G8R8A8_SRGB);
+            if (image.cpu_addr != output.address || i.size.width != output.width ||
+                i.size.height != output.height || i.size.depth != 1 || i.num_samples != 1 ||
+                i.resources.levels < 1 || i.resources.layers < 1 || (!rgba && i.format != format) ||
+                True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::Remapped | ImageFlagBits::Converted)) ||
+                image.guest_size_bytes < output.size) return false;
+            if (job.block_linear ? (i.type != ImageType::e2D || i.block.height != job.block_height ||
+                                    i.block.depth != 0 || i.tile_width_spacing != 0)
+                                 : (i.type != ImageType::Linear || i.pitch != output.pitch)) return false;
+            if (gpu_memory->GpuToCpuAddress(image.gpu_addr) != output.address ||
+                gpu_memory->MaxContinuousRange(image.gpu_addr, image.guest_size_bytes) < image.guest_size_bytes) return false;
+            return true;
+        };
+        // Written by a compute shader: storage usage, which color images get on demand
+        // (Image::AddStorageUsage), as for a guest shader's storage binding.
+        const auto renderable = [&](ImageId id) {
+            Image& image = slot_images[id];
+            if constexpr (requires { image.AddStorageUsage(); }) {
+                if (image.AddStorageUsage()) {
+                    NoteWriteRecorded(image, "storage usage upgrade");
+                    InvalidateScale(image);
+                }
+            }
+            if constexpr (requires { runtime.CanRenderVic(image); }) {
+                return runtime.CanRenderVic(image);
+            }
+            return true;
+        };
+        ImageId target{};
+        ForEachImageInRegion(output.address, output.size, [&](ImageId id, Image& image) {
+            if (!eligible(image)) return false;
+            target = id;
+            return true;
+        });
+        if (target && !renderable(target)) return false;
+        if (!target) {
+            const auto mapping = gpu_memory->FindGpuMapping(output.address, output.size);
+            if (!mapping) return false;
+            ImageInfo info;
+            info.format = format;
+            info.type = job.block_linear ? ImageType::e2D : ImageType::Linear;
+            info.resources = {.levels = 1, .layers = 1};
+            info.size = {output.width, output.height, 1};
+            if (job.block_linear) info.block = {0, job.block_height, 0};
+            else info.pitch = output.pitch;
+            target = FindOrInsertImage(info, *mapping);
+            if (!eligible(slot_images[target]) || !renderable(target)) return false;
+        }
+        targets.push_back(target);
+    }
+    // Resolve every plane before marking anything written. A rejected second plane cannot
+    // leave a first plane marked GPU-modified with uninitialized data.
+    std::vector<Image*> images;
+    for (size_t n = 0; n < targets.size(); ++n) {
+        const auto& output = job.targets[n];
+        const auto& target_image = slot_images[targets[n]];
+        const bool whole_image = target_image.guest_size_bytes == output.size &&
+                                 target_image.info.resources.levels == 1 &&
+                                 target_image.info.resources.layers == 1;
+        bool conflicting_writer = false;
+        ForEachImageInRegion(output.address, output.size, [&](ImageId id, Image& image) {
+            conflicting_writer |= (id != targets[n] || !whole_image) && True(image.flags & ImageFlagBits::GpuModified);
+            return conflicting_writer;
+        });
+        if (conflicting_writer) DownloadMemory(output.address, output.size);
+        ScaleDown(slot_images[targets[n]]);
+        WriteMemory(output.address, output.size);
+        PrepareImage(targets[n], true, whole_image);
+        vic_output_ranges[output.address] = output.size;
+        images.push_back(&slot_images[targets[n]]);
+    }
+    return render(images);
+}
+
+template <class P>
 void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
+    descriptor_tracker->NoteWrite(cpu_addr, size);
     // Walk the page views rather than the images: a sparse image's view knows which GPU range
     // the written CPU bytes back, so only that range needs a refresh.
     boost::container::small_vector<ImageMapId, 32> maps;
@@ -699,30 +1544,71 @@ void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
         map.picked = false;
         const ImageId image_id = map.image_id;
         Image& image = slot_images[image_id];
-        if ((True(image.flags & ImageFlagBits::Sparse) || IsPartialAstcRefreshable(image)) &&
+        if (False(image.flags & ImageFlagBits::Sparse) && !image.OverlapsTexels(cpu_addr, size)) {
+            // Its pages, not its texels: the guest data of a GPU rendered image would replace
+            // what the GPU wrote.
+            continue;
+        }
+        // Only the levels written lose their reads: the others still hold what was read.
+        const DAddr touched_begin = (std::max<DAddr>)(cpu_addr, map.cpu_addr);
+        const DAddr touched_end = (std::min<DAddr>)(cpu_addr + size, map.cpu_addr + map.size);
+        const u64 touched_offset = map.gpu_addr + (touched_begin - map.cpu_addr) - image.gpu_addr;
+        const u32 written =
+            image.LevelsOverlapping(touched_offset, touched_offset + (touched_end - touched_begin));
+        image.levels_sampled_since_write &= ~written;
+        image.levels_read_since_write &= ~written;
+        ImageNeedsCheck(image);
+        image.last_write_seq = ++access_seq;
+        for (u32 level = 0; level < MAX_MIP_LEVELS; ++level) {
+            if ((written >> level) & 1) {
+                image.level_write_seq[level] = image.last_write_seq;
+            }
+        }
+        last_write_seq = image.last_write_seq;
+        if ((True(image.flags & ImageFlagBits::Sparse) || IsPartialAstcRefreshable(image) ||
+             True(image.flags & ImageFlagBits::BcnCached)) &&
             True(image.flags & ImageFlagBits::Registered) &&
             (False(image.flags & ImageFlagBits::CpuModified) || image.partial_refresh)) {
+            // Only the tracked pages are released: an unsparse image tracks up to its texels' end.
+            const DAddr map_end =
+                True(image.flags & ImageFlagBits::Sparse)
+                    ? map.cpu_addr + map.size
+                    : (std::min<DAddr>)(map.cpu_addr + map.size,
+                                        image.cpu_addr + image.texels_extent_bytes);
             const DAddr written_begin = (std::max<DAddr>)(cpu_addr, map.cpu_addr);
-            const DAddr written_end = (std::min<DAddr>)(cpu_addr + size, map.cpu_addr + map.size);
-            const u64 begin = map.gpu_addr + (written_begin - map.cpu_addr) - image.gpu_addr;
+            const DAddr written_end = (std::min<DAddr>)(cpu_addr + size, map_end);
             if (False(image.flags & ImageFlagBits::CpuModified)) {
+                NoteCpuDirty(image);
                 // Stays tracked, so later writes before the refresh are recorded too.
                 image.flags |= ImageFlagBits::CpuModified;
                 image.partial_refresh = true;
                 image.partial_ranges.clear();
             }
-            AddPartialRange(image, image_id, begin, begin + (written_end - written_begin));
+            // The whole written pages are recorded and stop being tracked for this image: the
+            // guest streams textures with many small writes, and each tracked write takes the
+            // slow path. One per page is enough to know what to refresh.
+            const DAddr page_begin = (std::max<DAddr>)(
+                Common::AlignDown(written_begin, Core::DEVICE_PAGESIZE), map.cpu_addr);
+            const DAddr page_end = (std::min<DAddr>)(
+                Common::AlignUp(written_end, Core::DEVICE_PAGESIZE), map_end);
+            const u64 page_offset = map.gpu_addr + (page_begin - map.cpu_addr) - image.gpu_addr;
+            AddPartialRange(image, image_id, page_offset, page_offset + (page_end - page_begin));
+            if (True(image.flags & ImageFlagBits::Tracked)) {
+                ReleaseWrittenPages(image, written_begin, written_end);
+            }
             continue;
         }
         if (std::ranges::find(whole, image_id) != whole.end()) {
             continue;
         }
         whole.push_back(image_id);
+        VideoCore::VicDiag::ImageEvent("write invalidation", image, cpu_addr, size);
         image.partial_refresh = false;
         image.partial_ranges.clear();
         if (True(image.flags & ImageFlagBits::CpuModified)) {
             continue;
         }
+        NoteCpuDirty(image);
         image.flags |= ImageFlagBits::CpuModified;
         if (True(image.flags & ImageFlagBits::Tracked)) {
             UntrackImage(image, image_id);
@@ -754,6 +1640,35 @@ void TextureCache<P>::AddPartialRange(Image& image, ImageId image_id, u64 begin,
 }
 
 template <class P>
+template <typename BufferHandle>
+void TextureCache<P>::UpdateImagesFromBuffer(DAddr cpu_addr, size_t size, BufferHandle buffer,
+                                             u64 buffer_offset) {
+    if constexpr (requires(Image& image) { image.UploadSwizzledFromBuffer(buffer, buffer_offset); }) {
+        // The guest can write a render target through a storage buffer bound over its memory
+        // (e.g. a compute clear). Only images the binding matches exactly are replaced, a larger
+        // binding may hold unrelated live images in the parts the shader does not write.
+        static constexpr size_t MAX_BINDING_PADDING = 64 * 1024;
+        ForEachImageInRegion(cpu_addr, size, [&](ImageId image_id, Image& image) {
+            if (image.cpu_addr != cpu_addr || size < image.guest_size_bytes ||
+                size - image.guest_size_bytes > MAX_BINDING_PADDING ||
+                True(image.flags & ImageFlagBits::Remapped) ||
+                True(image.flags & ImageFlagBits::Sparse)) {
+                return;
+            }
+            if (!image.UploadSwizzledFromBuffer(buffer, buffer_offset)) {
+                return;
+            }
+            if (True(image.flags & ImageFlagBits::CpuModified)) {
+                MarkCpuClean(image, image_id);
+            }
+            write_source = WriteSource::BufferCopy;
+            MarkModification(image);
+            write_source = WriteSource::Unknown;
+        });
+    }
+}
+
+template <class P>
 bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
     if (!image.IsSafeGpuCopy()) {
         return false;
@@ -771,38 +1686,109 @@ bool TextureCache<P>::IsDownloadable(const ImageBase& image) const noexcept {
 template <class P>
 void TextureCache<P>::DownloadMemory(DAddr cpu_addr, size_t size) {
     boost::container::small_vector<ImageId, 16> images;
-    ForEachImageInRegion(cpu_addr, size, [this, &images](ImageId image_id, ImageBase& image) {
+    ForEachImageInRegion(cpu_addr, size, [this, &images, cpu_addr, size](ImageId image_id, ImageBase& image) {
         if (!IsDownloadable(image)) {
             return;
         }
+        VideoCore::VicDiag::ImageEvent("download", image, cpu_addr, size);
         image.flags &= ~ImageFlagBits::GpuModified;
         images.push_back(image_id);
     });
     if (images.empty()) {
         return;
     }
+    // The last written last: guest memory gets its layout. An image synced from an alias has the
+    // alias's tick (same texels, but another size has another layout): before the writer.
     std::ranges::sort(images, [this](ImageId lhs, ImageId rhs) {
-        return slot_images[lhs].modification_tick < slot_images[rhs].modification_tick;
+        const ImageBase& a = slot_images[lhs];
+        const ImageBase& b = slot_images[rhs];
+        if (a.modification_tick != b.modification_tick) {
+            return a.modification_tick < b.modification_tick;
+        }
+        return a.alias_synced && !b.alias_synced;
     });
+    VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::ImageDownloads, images.size());
+    if (VideoCore::FrameDiag::Enabled()) {
+        // Each download makes the CPU wait for the GPU to finish everything recorded before it.
+        for (const ImageId image_id : images) {
+            const Image& image = slot_images[image_id];
+            LOG_INFO(HW_GPU,
+                     "Image download for a read of 0x{:x}+0x{:x}: {} {}x{}x{} levels {} layers {} "
+                     "at gpu 0x{:x} (0x{:x} bytes), flags 0x{:x}, {} views, last GPU write tick {}",
+                     cpu_addr, size, image.info.format, image.info.size.width,
+                     image.info.size.height, image.info.size.depth, image.info.resources.levels,
+                     image.info.resources.layers, image.gpu_addr, image.guest_size_bytes,
+                     static_cast<u32>(image.flags), image.image_view_ids.size(),
+                     image.modification_tick);
+        }
+    }
     for (const ImageId image_id : images) {
         Image& image = slot_images[image_id];
-        if (image.KleddCanSplitDepthStencil()) {
-            KleddDownloadDepthStencil(image);
+        if (image.CanSplitDepthStencil()) {
+            DownloadDepthStencil(image);
             continue;
         }
         auto map = runtime.DownloadStagingBuffer(image.unswizzled_size_bytes);
-        const auto copies = FullDownloadCopies(image.info);
-        image.DownloadMemory(map, copies);
-        runtime.Finish();
-        SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, map.mapped_span,
+        const auto copies = FullDownloadCopies(image.DownloadLayout());
+        const auto readback_start = std::chrono::steady_clock::now();
+        bool done = false;
+        if constexpr (requires { runtime.DownloadApart(image, map, copies); }) {
+            // Its writes are all submitted already: copy it in a submission of its own and wait
+            // for that, instead of submitting (and waiting for) everything recorded since, which
+            // can include uploads whose data is still being read from disk.
+            done = CanDownloadApart(image_id, image) && runtime.DownloadApart(image, map, copies);
+        }
+        if (!done) {
+            image.DownloadMemory(map, copies);
+            runtime.Finish();
+        }
+        if (VideoCore::FrameDiag::Enabled()) {
+            u64 current_submission = 0;
+            if constexpr (requires { runtime.CurrentSubmission(); }) {
+                current_submission = runtime.CurrentSubmission();
+            }
+            LOG_INFO(HW_GPU,
+                     "Image readback at gpu 0x{:x}: {}, {:.1f} ms (last write recorded in "
+                     "submission {}, {} now; last writer: {})",
+                     image.gpu_addr, done ? "in a submission of its own" : "with the pending work",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                               readback_start)
+                         .count(),
+                     image.write_submission, current_submission, image.last_writer);
+        }
+        SwizzleImage(*gpu_memory, image.gpu_addr, image.DownloadLayout(), copies, map.mapped_span,
                      swizzle_data_buffer);
     }
 }
 
-namespace KleddDetail {
-/// Depth part of a downloaded texel as 24-bit unorm. Host D32_SFLOAT depth (GPUs without D24S8)
-/// arrives as a 32-bit float and is converted; host D24 depth is already in the low 24 bits.
-inline u32 KleddDepth24(u32 word, bool depth_float) {
+template <class P>
+bool TextureCache<P>::CanDownloadApart(ImageId image_id, const Image& image) const {
+    if constexpr (requires { runtime.CurrentSubmission(); }) {
+        static const bool disabled = [] {
+            const char* const env = std::getenv("EDEN_READBACK_APART");
+            return env != nullptr && std::string_view{env} == "0";
+        }();
+        if (disabled || image.write_submission >= runtime.CurrentSubmission()) {
+            return false;
+        }
+        if (True(image.flags & ImageFlagBits::Rescaled) || True(image.flags & ImageFlagBits::Sparse) ||
+            image.info.num_samples != 1 || image.CanSplitDepthStencil()) {
+            return false;
+        }
+        const auto is_this = [&](ImageViewId view_id) {
+            return view_id && slot_image_views[view_id].image_id == image_id;
+        };
+        return std::ranges::none_of(render_targets.color_buffer_ids, is_this) &&
+               !is_this(render_targets.depth_buffer_id);
+    } else {
+        return false;
+    }
+}
+
+namespace Detail {
+/// Returns the depth of a downloaded texel as 24-bit unorm. D32_SFLOAT depth (hosts without
+/// D24S8) is converted from float; D24 depth already sits in the low 24 bits.
+inline u32 DownloadedDepthToD24(u32 word, bool depth_float) {
     if (!depth_float) {
         return word & 0x00FFFFFFu;
     }
@@ -816,29 +1802,39 @@ inline u32 KleddDepth24(u32 word, bool depth_float) {
     }
     return static_cast<u32>(static_cast<double>(depth) * 16777215.0 + 0.5);
 }
-
+/// Packs 24-bit depth and 8-bit stencil into the guest's 32-bit D24S8 layout
+inline u32 PackD24S8(u32 d24, u32 s8, bool stencil_low) {
+    return stencil_low ? ((d24 << 8) | s8) : (d24 | (s8 << 24));
+}
 /// Scaled coordinate of the texel under the centre of a guest texel: floor((guest + 0.5) * scale)
-inline u32 KleddScaledCenter(u32 guest, u32 up_scale, u32 down_shift) {
+inline u32 ScaledTexelCenter(u32 guest, u32 up_scale, u32 down_shift) {
     return (((guest * 2 + 1) * up_scale) >> down_shift) / 2;
 }
-} // namespace KleddDetail
+} // namespace Detail
 
 template <class P>
-void TextureCache<P>::KleddDownloadDepthStencil(Image& image) {
-    // Download depth (4 bytes/texel, D24 in the low bits) and stencil (1 byte/texel) to separate
-    // regions of the staging buffer, then rebuild the guest's packed 32-bit layout on the CPU.
+void TextureCache<P>::DownloadDepthStencil(Image& image) {
+    // Depth (4 bytes per texel) and stencil (1 byte per texel) go to separate regions of the
+    // staging buffer, then the guest's packed 32-bit layout is rebuilt on the CPU.
+    if constexpr (requires { image.copy_from_scaled; }) {
+        const auto& resolution = Settings::values.resolution_info;
+        if (True(image.flags & ImageFlagBits::Rescaled) && resolution.active) {
+            DownloadScaledDepthStencil(image);
+            return;
+        }
+    }
     const size_t depth_bytes = image.unswizzled_size_bytes;
     const size_t split = Common::AlignUp(depth_bytes, 256);
     auto map = runtime.DownloadStagingBuffer(split + depth_bytes / 4 + 256);
-    const auto copies = FullDownloadCopies(image.info);
-    image.kledd_stencil_split = split;
+    const auto copies = FullDownloadCopies(image.DownloadLayout());
+    image.stencil_split_offset = split;
     image.DownloadMemory(map, copies);
-    image.kledd_stencil_split = 0;
+    image.stencil_split_offset = 0;
     runtime.Finish();
 
     u8* const base = map.mapped_span.data();
     const bool stencil_low = image.info.format == PixelFormat::S8_UINT_D24_UNORM;
-    const bool depth_float = image.KleddDepthIsFloat();
+    const bool depth_float = image.IsDepthFloat();
     for (const auto& copy : copies) {
         const u32 width = copy.image_extent.width;
         const u32 height = copy.image_extent.height;
@@ -853,19 +1849,102 @@ void TextureCache<P>::KleddDownloadDepthStencil(Image& image) {
                     u8* const word_ptr = base + copy.buffer_offset + texel * 4;
                     u32 word;
                     std::memcpy(&word, word_ptr, sizeof(word));
-                    const u32 d24 = KleddDetail::KleddDepth24(word, depth_float);
+                    const u32 d24 = Detail::DownloadedDepthToD24(word, depth_float);
                     const u32 s8 = base[split + copy.buffer_offset / 4 + texel];
-                    word = stencil_low ? ((d24 << 8) | s8) : (d24 | (s8 << 24));
+                    word = Detail::PackD24S8(d24, s8, stencil_low);
                     std::memcpy(word_ptr, &word, sizeof(word));
                 }
             }
         }
     }
-    SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies,
+    SwizzleImage(*gpu_memory, image.gpu_addr, image.DownloadLayout(), copies,
                  map.mapped_span.subspan(0, depth_bytes), swizzle_data_buffer);
-    if (Settings::values.kledd_dma_readback_log.GetValue()) {
-        LOG_INFO(HW_GPU, "KLEDD ds-download {}x{} fmt={} bytes={}", image.info.size.width,
-                 image.info.size.height, static_cast<u32>(image.info.format), depth_bytes);
+}
+
+template <class P>
+void TextureCache<P>::DownloadScaledDepthStencil(Image& image) {
+    // A rescaled image: copied straight from the scaled image (scaling it down first goes through
+    // a helper blit on GPUs that can't blit depth-stencil, e.g. AMD, and that blit can drop the
+    // stencil), then each guest texel takes the scaled texel under its center, as the copy
+    // engine's depth-stencil readback does.
+    if constexpr (requires { image.copy_from_scaled; }) {
+        const auto& resolution = Settings::values.resolution_info;
+        const bool is_2d = image.info.type == ImageType::e2D;
+        const auto copies = FullDownloadCopies(image.DownloadLayout());
+        std::vector<BufferImageCopy> scaled_copies(copies.begin(), copies.end());
+        size_t scaled_bytes = 0;
+        for (BufferImageCopy& copy : scaled_copies) {
+            const u32 width = resolution.ScaleUp(copy.image_extent.width);
+            const u32 height =
+                is_2d ? resolution.ScaleUp(copy.image_extent.height) : copy.image_extent.height;
+            const u32 layers = static_cast<u32>(copy.image_subresource.num_layers);
+            copy.buffer_offset = scaled_bytes;
+            copy.buffer_row_length = 0;
+            copy.buffer_image_height = 0;
+            copy.image_offset.x = static_cast<s32>(resolution.ScaleUp(
+                static_cast<u32>(copy.image_offset.x)));
+            if (is_2d) {
+                copy.image_offset.y = static_cast<s32>(resolution.ScaleUp(
+                    static_cast<u32>(copy.image_offset.y)));
+            }
+            copy.image_extent.width = width;
+            copy.image_extent.height = height;
+            scaled_bytes += size_t{width} * height * copy.image_extent.depth * layers * 4;
+            copy.buffer_size = size_t{width} * height * copy.image_extent.depth * layers * 4;
+        }
+        const size_t split = Common::AlignUp(scaled_bytes, 256);
+        auto map = runtime.DownloadStagingBuffer(split + scaled_bytes / 4 + 256);
+        image.stencil_split_offset = split;
+        image.copy_from_scaled = true;
+        image.DownloadMemory(map, scaled_copies);
+        image.copy_from_scaled = false;
+        image.stencil_split_offset = 0;
+        runtime.Finish();
+
+        const u8* const base = map.mapped_span.data();
+        std::vector<u8> guest(image.unswizzled_size_bytes);
+        const bool stencil_low = image.info.format == PixelFormat::S8_UINT_D24_UNORM;
+        const bool depth_float = image.IsDepthFloat();
+        for (size_t i = 0; i < copies.size(); ++i) {
+            const BufferImageCopy& copy = copies[i];
+            const BufferImageCopy& scaled = scaled_copies[i];
+            const u32 width = copy.image_extent.width;
+            const u32 height = copy.image_extent.height;
+            const u32 row = copy.buffer_row_length != 0 ? copy.buffer_row_length : width;
+            const u32 rows = copy.buffer_image_height != 0 ? copy.buffer_image_height : height;
+            const u32 slices = static_cast<u32>(copy.image_subresource.num_layers) *
+                               copy.image_extent.depth;
+            const u32 scaled_width = scaled.image_extent.width;
+            const u32 scaled_height = scaled.image_extent.height;
+            for (u32 slice = 0; slice < slices; ++slice) {
+                for (u32 y = 0; y < height; ++y) {
+                    const u32 sy = is_2d ? (std::min)(Detail::ScaledTexelCenter(
+                                                          y, resolution.up_scale,
+                                                          resolution.down_shift),
+                                                      scaled_height - 1)
+                                         : y;
+                    for (u32 x = 0; x < width; ++x) {
+                        const u32 sx = (std::min)(
+                            Detail::ScaledTexelCenter(x, resolution.up_scale,
+                                                      resolution.down_shift),
+                            scaled_width - 1);
+                        const size_t scaled_texel =
+                            (size_t{slice} * scaled_height + sy) * scaled_width + sx;
+                        u32 word;
+                        std::memcpy(&word, base + scaled.buffer_offset + scaled_texel * 4,
+                                    sizeof(word));
+                        const u32 d24 = Detail::DownloadedDepthToD24(word, depth_float);
+                        const u32 s8 = base[split + scaled.buffer_offset / 4 + scaled_texel];
+                        word = Detail::PackD24S8(d24, s8, stencil_low);
+                        const size_t texel = (size_t{slice} * rows + y) * row + x;
+                        std::memcpy(guest.data() + copy.buffer_offset + texel * 4, &word,
+                                    sizeof(word));
+                    }
+                }
+            }
+        }
+        SwizzleImage(*gpu_memory, image.gpu_addr, image.DownloadLayout(), copies, guest,
+                     swizzle_data_buffer);
     }
 }
 
@@ -897,16 +1976,21 @@ std::optional<VideoCore::RasterizerDownloadArea> TextureCache<P>::GetFlushArea(D
 
 template <class P>
 void TextureCache<P>::UnmapMemory(DAddr cpu_addr, size_t size) {
+    descriptor_tracker->NoteUnmap(cpu_addr, size);
     boost::container::small_vector<ImageId, 16> deleted_images;
     ForEachImageInRegion(cpu_addr, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
+        VideoCore::VicDiag::ImageEvent("unmap delete", image, cpu_addr, size);
         if (True(image.flags & ImageFlagBits::Tracked)) {
             UntrackImage(image, id);
         }
         UnregisterImage(id);
         DeleteImage(id);
     }
+    std::erase_if(vic_output_ranges, [&](const auto& range) {
+        return range.first < cpu_addr + size && cpu_addr < range.first + range.second;
+    });
 }
 
 template <class P>
@@ -916,8 +2000,8 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
                             [&](ImageId id, Image&) { deleted_images.push_back(id); });
     for (const ImageId id : deleted_images) {
         Image& image = slot_images[id];
-        CancelPendingUnswizzle(id);
-        image.flags &= ~ImageFlagBits::IsDecoding;
+        VideoCore::VicDiag::ImageEvent("GPU mapping change", image, gpu_addr, size);
+        ImageNeedsCheck(image);
         if (True(image.flags & ImageFlagBits::Sparse)) {
             // Its CPU page views describe the old mapping until the next refresh rebuilds them.
             image.sparse_mapping_stale = true;
@@ -955,12 +2039,36 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
     if (!result) {
         return false;
     }
-    const BlitImages images = *result;
+    BlitImages images = *result;
+    // A blit reads and writes guest data: BCn replacements give way to the guest's own images.
+    const bool dropped_dst = DropBcnImage(images.dst_id);
+    const bool dropped_src = images.src_id != images.dst_id && DropBcnImage(images.src_id);
+    if (dropped_dst || dropped_src) {
+        bcn_creation_blocked = true;
+        const auto again = GetBlitImages(dst, src, copy);
+        bcn_creation_blocked = false;
+        if (!again) {
+            return false;
+        }
+        images = *again;
+    }
     const ImageId dst_id = images.dst_id;
     const ImageId src_id = images.src_id;
 
     PrepareImage(src_id, false, false);
-    PrepareImage(dst_id, true, false);
+    // A plain copy onto the whole of a one-level, one-layer image replaces all of it: its guest
+    // data needn't be uploaded first.
+    const ImageBase& dst_info_image = slot_images[dst_id];
+    const auto [dst_log2_x, dst_log2_y] = SamplesLog2(dst_info_image.info.num_samples);
+    const bool overwrites_dst =
+        dst_id != src_id && copy.operation == Tegra::Engines::Fermi2D::Operation::SrcCopy &&
+        dst_info_image.info.resources.levels == 1 && dst_info_image.info.resources.layers == 1 &&
+        dst_info_image.gpu_addr == dst.Address() && copy.dst_x0 <= 0 && copy.dst_y0 <= 0 &&
+        (copy.dst_x1 >> dst_log2_x) >= static_cast<s32>(dst_info_image.info.size.width) &&
+        (copy.dst_y1 >> dst_log2_y) >= static_cast<s32>(dst_info_image.info.size.height);
+    write_source = WriteSource::Blit;
+    PrepareImage(dst_id, true, overwrites_dst);
+    write_source = WriteSource::Unknown;
 
     Image& dst_image = slot_images[dst_id];
     Image& src_image = slot_images[src_id];
@@ -968,6 +2076,19 @@ bool TextureCache<P>::BlitImage(const Tegra::Engines::Fermi2D::Surface& dst,
     bool is_dst_rescaled = True(dst_image.flags & ImageFlagBits::Rescaled);
 
     const bool is_resolve = src_image.info.num_samples != 1 && dst_image.info.num_samples == 1;
+    if (VideoCore::FrameDiag::Enabled() &&
+        GetFormatType(src_image.info.format) != SurfaceType::ColorTexture) {
+        static std::map<std::string, u64> kinds;
+        const std::string key = std::format(
+            "src {}x{} rescaled {} can {} -> dst {}x{} rescaled {} can {}",
+            src_image.info.size.width, src_image.info.size.height, is_src_rescaled,
+            ImageCanRescale(src_image), dst_image.info.size.width, dst_image.info.size.height,
+            is_dst_rescaled, ImageCanRescale(dst_image));
+        const u64 count = ++kinds[key];
+        if (kinds.size() < 128 && (count == 1 || count == 100 || count == 10000)) {
+            LOG_INFO(HW_GPU, "Depth blit (x{}): {}", count, key);
+        }
+    }
     if (is_src_rescaled != is_dst_rescaled) {
         if (ImageCanRescale(src_image)) {
             ScaleUp(src_image);
@@ -1064,6 +2185,12 @@ std::pair<typename P::ImageView*, bool> TextureCache<P>::TryFindFramebufferImage
         if (image.image_view_ids.empty()) {
             continue;
         }
+        // Guest data it doesn't hold yet (not uploaded, or newer CPU writes): the frame is shown
+        // from guest memory instead.
+        if (True(image.flags & ImageFlagBits::CpuModified) &&
+            False(image.flags & ImageFlagBits::GpuModified)) {
+            continue;
+        }
         valid_image_ids.push_back(map.image_id);
     }
 
@@ -1143,7 +2270,7 @@ void TextureCache<P>::CommitAsyncFlushes() {
             for (const PendingDownload& download_info : download_ids) {
                 if (download_info.is_swizzle) {
                     Image& image = slot_images[download_info.object_id];
-                    const auto copies = FullDownloadCopies(image.info);
+                    const auto copies = FullDownloadCopies(image.DownloadLayout());
                     image.DownloadMemory(download_map, copies);
                     download_map.offset += Common::AlignUp(image.unswizzled_size_bytes, 64);
                 }
@@ -1176,63 +2303,61 @@ void TextureCache<P>::PopAsyncFlushes() {
             auto& download_buffer = download_map[download_info.async_buffer_id];
             if (download_info.is_swizzle) {
                 const ImageBase& image = slot_images[download_info.object_id];
-                const auto copies = FullDownloadCopies(image.info);
+                const auto copies = FullDownloadCopies(image.DownloadLayout());
                 download_buffer.offset -= Common::AlignUp(image.unswizzled_size_bytes, 64);
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
-                SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, download_span, swizzle_data_buffer);
+                SwizzleImage(*gpu_memory, image.gpu_addr, image.DownloadLayout(), copies, download_span, swizzle_data_buffer);
             } else {
                 const BufferDownload& buffer_info = slot_buffer_downloads[download_info.object_id];
                 std::span<u8> download_span =
                     download_buffer.mapped_span.subspan(download_buffer.offset);
-                if (buffer_info.kledd_ds && buffer_info.kledd_scaled) {
+                if (buffer_info.split_depth_stencil && buffer_info.from_scaled) {
                     u8* const base = download_span.data();
-                    u8* const out = base + buffer_info.kledd_out_offset;
-                    for (u32 y = 0; y < buffer_info.kledd_height; ++y) {
-                        const u32 sy = std::clamp(
-                            KleddDetail::KleddScaledCenter(buffer_info.kledd_guest_y + y,
-                                                           buffer_info.kledd_up_scale,
-                                                           buffer_info.kledd_down_shift),
-                            buffer_info.kledd_scaled_y,
-                            buffer_info.kledd_scaled_y + buffer_info.kledd_src_height - 1) -
-                            buffer_info.kledd_scaled_y;
-                        for (u32 x = 0; x < buffer_info.kledd_width; ++x) {
-                            const u32 sx = std::clamp(
-                                KleddDetail::KleddScaledCenter(buffer_info.kledd_guest_x + x,
-                                                               buffer_info.kledd_up_scale,
-                                                               buffer_info.kledd_down_shift),
-                                buffer_info.kledd_scaled_x,
-                                buffer_info.kledd_scaled_x + buffer_info.kledd_src_width - 1) -
-                                buffer_info.kledd_scaled_x;
+                    u8* const out = base + buffer_info.out_offset;
+                    for (u32 y = 0; y < buffer_info.height; ++y) {
+                        const u32 sy =
+                            std::clamp(Detail::ScaledTexelCenter(buffer_info.guest_y + y,
+                                                                 buffer_info.up_scale,
+                                                                 buffer_info.down_shift),
+                                       buffer_info.scaled_y,
+                                       buffer_info.scaled_y + buffer_info.src_height - 1) -
+                            buffer_info.scaled_y;
+                        for (u32 x = 0; x < buffer_info.width; ++x) {
+                            const u32 sx =
+                                std::clamp(Detail::ScaledTexelCenter(buffer_info.guest_x + x,
+                                                                     buffer_info.up_scale,
+                                                                     buffer_info.down_shift),
+                                           buffer_info.scaled_x,
+                                           buffer_info.scaled_x + buffer_info.src_width - 1) -
+                                buffer_info.scaled_x;
                             const size_t src_texel =
-                                static_cast<size_t>(sy) * buffer_info.kledd_src_width + sx;
+                                static_cast<size_t>(sy) * buffer_info.src_width + sx;
                             u32 word;
                             std::memcpy(&word, base + src_texel * 4, sizeof(word));
                             const u32 d24 =
-                                KleddDetail::KleddDepth24(word, buffer_info.kledd_depth_float);
-                            const u32 s8 = base[buffer_info.kledd_split + src_texel];
-                            word = buffer_info.kledd_stencil_low ? ((d24 << 8) | s8)
-                                                                 : (d24 | (s8 << 24));
+                                Detail::DownloadedDepthToD24(word, buffer_info.depth_float);
+                            const u32 s8 = base[buffer_info.stencil_offset + src_texel];
+                            word = Detail::PackD24S8(d24, s8, buffer_info.stencil_low);
                             const size_t texel =
-                                static_cast<size_t>(y) * buffer_info.kledd_row + x;
+                                static_cast<size_t>(y) * buffer_info.row_length + x;
                             std::memcpy(out + texel * 4, &word, sizeof(word));
                         }
                     }
                     gpu_memory->WriteBlock(buffer_info.address, out, buffer_info.size);
-                } else if (buffer_info.kledd_ds) {
+                } else if (buffer_info.split_depth_stencil) {
                     u8* const base = download_span.data();
-                    for (u32 y = 0; y < buffer_info.kledd_height; ++y) {
-                        for (u32 x = 0; x < buffer_info.kledd_width; ++x) {
+                    for (u32 y = 0; y < buffer_info.height; ++y) {
+                        for (u32 x = 0; x < buffer_info.width; ++x) {
                             const size_t texel =
-                                static_cast<size_t>(y) * buffer_info.kledd_row + x;
+                                static_cast<size_t>(y) * buffer_info.row_length + x;
                             u8* const word_ptr = base + texel * 4;
                             u32 word;
                             std::memcpy(&word, word_ptr, sizeof(word));
                             const u32 d24 =
-                                KleddDetail::KleddDepth24(word, buffer_info.kledd_depth_float);
-                            const u32 s8 = base[buffer_info.kledd_split + texel];
-                            word = buffer_info.kledd_stencil_low ? ((d24 << 8) | s8)
-                                                                 : (d24 | (s8 << 24));
+                                Detail::DownloadedDepthToD24(word, buffer_info.depth_float);
+                            const u32 s8 = base[buffer_info.stencil_offset + texel];
+                            word = Detail::PackD24S8(d24, s8, buffer_info.stencil_low);
                             std::memcpy(word_ptr, &word, sizeof(word));
                         }
                     }
@@ -1269,7 +2394,7 @@ void TextureCache<P>::PopAsyncFlushes() {
                 continue;
             }
             Image& image = slot_images[download_info.object_id];
-            const auto copies = FullDownloadCopies(image.info);
+            const auto copies = FullDownloadCopies(image.DownloadLayout());
             image.DownloadMemory(download_map, copies);
             download_map.offset += image.unswizzled_size_bytes;
         }
@@ -1282,8 +2407,8 @@ void TextureCache<P>::PopAsyncFlushes() {
                 continue;
             }
             const ImageBase& image = slot_images[download_info.object_id];
-            const auto copies = FullDownloadCopies(image.info);
-            SwizzleImage(*gpu_memory, image.gpu_addr, image.info, copies, download_span, swizzle_data_buffer);
+            const auto copies = FullDownloadCopies(image.DownloadLayout());
+            SwizzleImage(*gpu_memory, image.gpu_addr, image.DownloadLayout(), copies, download_span, swizzle_data_buffer);
             download_map.offset += image.unswizzled_size_bytes;
             download_span = download_span.subspan(image.unswizzled_size_bytes);
         }
@@ -1294,45 +2419,63 @@ void TextureCache<P>::PopAsyncFlushes() {
 template <class P>
 ImageId TextureCache<P>::DmaImageId(const Tegra::DMA::ImageOperand& operand, bool is_upload) {
     const ImageInfo dst_info(operand);
-    kledd_last_dma = {};
-    const ImageId dst_id = FindDMAImage(dst_info, operand.address);
+    ImageId dst_id = FindDMAImage(dst_info, operand.address);
+    const bool exact_found = dst_id != ImageId{};
+    if (!dst_id && IsSurfaceModelEnabled()) {
+        dst_id = FindSurfaceDmaImage(dst_info, operand.address, is_upload);
+    }
+    if (VideoCore::FrameDiag::Enabled() && IsSurfaceModelEnabled()) {
+        static std::map<std::string, u64> kinds;
+        std::string images;
+        if (const std::optional<DAddr> cpu = gpu_memory->GpuToCpuAddress(operand.address)) {
+            ForEachImageInRegion(*cpu, CalculateGuestSizeInBytes(dst_info),
+                                 [&](ImageId, ImageBase& e) {
+                                     images += std::format(
+                                         " [{} {}x{} L{} at+0x{:x} flags 0x{:x}]",
+                                         static_cast<u32>(e.info.format), e.info.size.width,
+                                         e.info.size.height, e.info.resources.levels,
+                                         e.gpu_addr - operand.address,
+                                         static_cast<u32>(e.flags));
+                                     return false;
+                                 });
+        }
+        const std::string key = std::format(
+            "{} info type {} fmt {} {}x{} levels {} -> {} | images{}",
+            is_upload ? "upload" : "download", static_cast<u32>(dst_info.type),
+            static_cast<u32>(dst_info.format), dst_info.size.width, dst_info.size.height,
+            dst_info.resources.levels,
+            exact_found ? "exact" : (dst_id ? "surface" : "none"), images);
+        const u64 count = ++kinds[key];
+        if (kinds.size() < 128 && (count == 1 || count == 100 || count == 10000)) {
+            LOG_INFO(HW_GPU, "DMA image (x{}): {}", count, key);
+        }
+    }
     if (!dst_id) {
-        kledd_last_dma.reason = 1;
         return NULL_IMAGE_ID;
     }
     auto& image = slot_images[dst_id];
-    kledd_last_dma.image_index = dst_id.index;
-    kledd_last_dma.flags = static_cast<u32>(image.flags);
-    kledd_last_dma.width = image.info.size.width;
-    kledd_last_dma.height = image.info.size.height;
-    kledd_last_dma.format = static_cast<u32>(image.info.format);
-    kledd_last_dma.tick = image.modification_tick;
-    // eden-kledd: the scan readback fix is always on, so readbacks always take the GPU path
-    const bool kledd_fix = !is_upload;
-    if (kledd_fix && True(image.flags & ImageFlagBits::CpuModified)) {
-        // Guest memory is newer than the host image: let the CPU path copy it.
-        kledd_last_dma.reason = 6;
+    // Depth/stencil readbacks always go through the split download, which keeps depth and
+    // stencil from overlapping. Other images keep the regular checks.
+    const bool split_depth_stencil = !is_upload && image.CanSplitDepthStencil();
+    if (split_depth_stencil && True(image.flags & ImageFlagBits::CpuModified)) {
+        // Guest memory is newer than the host image, let the CPU path copy it
         return NULL_IMAGE_ID;
     }
-    if (!kledd_fix && False(image.flags & ImageFlagBits::GpuModified)) {
+    if (!split_depth_stencil && False(image.flags & ImageFlagBits::GpuModified)) {
         // No need to waste time on an image that's synced with guest
-        kledd_last_dma.reason = 2;
         return NULL_IMAGE_ID;
     }
     if (image.info.type == ImageType::e3D) {
         // Don't accelerate 3D images.
-        kledd_last_dma.reason = 3;
         return NULL_IMAGE_ID;
     }
-    if (!kledd_fix && !is_upload && !image.info.dma_downloaded) {
+    if (!split_depth_stencil && !is_upload && !image.info.dma_downloaded) {
         // Force a full sync.
         image.info.dma_downloaded = true;
-        kledd_last_dma.reason = 4;
         return NULL_IMAGE_ID;
     }
     const auto base = image.TryFindBase(operand.address);
     if (!base) {
-        kledd_last_dma.reason = 5;
         return NULL_IMAGE_ID;
     }
     return dst_id;
@@ -1409,10 +2552,10 @@ std::pair<typename TextureCache<P>::Image*, BufferImageCopy> TextureCache<P>::Dm
 }
 
 template <class P>
-bool TextureCache<P>::KleddDownloadDepthStencilToGuest(Image* image, const BufferImageCopy& copy,
-                                                       GPUVAddr address, size_t size) {
+bool TextureCache<P>::DownloadDepthStencilToGuest(Image* image, const BufferImageCopy& copy,
+                                                  GPUVAddr address, size_t size) {
     if constexpr (IMPLEMENTS_ASYNC_DOWNLOADS) {
-        if (!image->KleddCanSplitDepthStencil()) {
+        if (!image->CanSplitDepthStencil()) {
             return false;
         }
         const u32 row =
@@ -1442,45 +2585,40 @@ bool TextureCache<P>::KleddDownloadDepthStencilToGuest(Image* image, const Buffe
             src_copy.image_offset.y = static_cast<s32>(scaled_y);
             src_copy.image_extent.width = src_width;
             src_copy.image_extent.height = src_height;
-            download.kledd_scaled = true;
-            download.kledd_src_width = src_width;
-            download.kledd_src_height = src_height;
-            download.kledd_guest_x = x;
-            download.kledd_guest_y = y;
-            download.kledd_scaled_x = scaled_x;
-            download.kledd_scaled_y = scaled_y;
-            download.kledd_up_scale = resolution.up_scale;
-            download.kledd_down_shift = resolution.down_shift;
+            download.from_scaled = true;
+            download.src_width = src_width;
+            download.src_height = src_height;
+            download.guest_x = x;
+            download.guest_y = y;
+            download.scaled_x = scaled_x;
+            download.scaled_y = scaled_y;
+            download.up_scale = resolution.up_scale;
+            download.down_shift = resolution.down_shift;
         }
         const size_t split = Common::AlignUp(depth_bytes, 256);
         const size_t out_offset = Common::AlignUp(split + depth_bytes / 4, 256);
-        auto staging = runtime.DownloadStagingBuffer(out_offset + (scaled ? size : 0) + 256, true);
+        auto staging =
+            runtime.DownloadStagingBuffer(out_offset + (scaled ? size : 0) + 256, true);
         std::array buffers{staging.buffer};
         std::array<size_t, 1> offsets{static_cast<size_t>(staging.offset)};
-        image->kledd_stencil_split = split;
-        image->kledd_copy_scaled = scaled;
+        image->stencil_split_offset = split;
+        image->copy_from_scaled = scaled;
         image->DownloadMemory(buffers, offsets, std::span<const BufferImageCopy>(&src_copy, 1));
-        image->kledd_copy_scaled = false;
-        image->kledd_stencil_split = 0;
+        image->copy_from_scaled = false;
+        image->stencil_split_offset = 0;
 
-        download.kledd_ds = true;
-        download.kledd_stencil_low = image->info.format == PixelFormat::S8_UINT_D24_UNORM;
-        download.kledd_depth_float = image->KleddDepthIsFloat();
-        download.kledd_split = split;
-        download.kledd_width = copy.image_extent.width;
-        download.kledd_height = copy.image_extent.height;
-        download.kledd_row = row;
-        download.kledd_out_offset = out_offset;
+        download.out_offset = out_offset;
+        download.split_depth_stencil = true;
+        download.stencil_low = image->info.format == PixelFormat::S8_UINT_D24_UNORM;
+        download.depth_float = image->IsDepthFloat();
+        download.stencil_offset = split;
+        download.width = copy.image_extent.width;
+        download.height = copy.image_extent.height;
+        download.row_length = row;
         auto slot = slot_buffer_downloads.insert(download);
         const PendingDownload pending{false, uncommitted_async_buffers.size(), slot};
         uncommitted_downloads.emplace_back(pending);
         uncommitted_async_buffers.emplace_back(staging);
-        if (Settings::values.kledd_dma_readback_log.GetValue()) {
-            LOG_INFO(HW_GPU, "KLEDD ds-dma {}x{} row={} dst={:#x} size={} depth={} scaled={}x{}",
-                     copy.image_extent.width, copy.image_extent.height, row, address, size,
-                     download.kledd_depth_float ? "f32" : "d24", download.kledd_src_width,
-                     download.kledd_src_height);
-        }
         return true;
     } else {
         return false;
@@ -1524,15 +2662,9 @@ bool TextureCache<P>::IsPartialAstcRefreshable(const Image& image) const {
                   }) {
         return false;
     } else {
-        // EDEN_NO_PARTIAL_ASTC=1 or the lab box turns partial refreshes off, for A/B testing.
-        // eden-kledd: never with BC7 recompression: the GPU BC7 path decodes whole levels, and
-        // the partial path stages only the rewritten rows' bytes.
+        // EDEN_NO_PARTIAL_ASTC=1 turns partial refreshes off, for A/B testing.
         static const bool disabled = std::getenv("EDEN_NO_PARTIAL_ASTC") != nullptr;
-        if (disabled || !Settings::values.kledd_partial_astc.GetValue() ||
-            Settings::values.astc_recompression.GetValue() == Settings::AstcRecompression::Bc7) {
-            return false;
-        }
-        return True(image.flags & ImageFlagBits::AcceleratedUpload) &&
+        return !disabled && True(image.flags & ImageFlagBits::AcceleratedUpload) &&
                False(image.flags & ImageFlagBits::Rescaled) &&
                IsPixelFormatASTC(image.info.format) && image.info.type == ImageType::e2D &&
                image.info.num_samples == 1;
@@ -1634,6 +2766,13 @@ bool TextureCache<P>::TryPartialAstcRefresh(Image& image,
         }
         runtime.AccelerateAstcRows(image, staging, parts, rows);
         runtime.InsertUploadMemoryBarrier();
+        if (!BcnExportDir().empty()) {
+            // The staging buffer only holds the rewritten rows: read the whole texture.
+            std::vector<u8> guest(image.guest_size_bytes);
+            gpu_memory->ReadBlock(image.gpu_addr, guest.data(), guest.size(),
+                                  VideoCommon::CacheType::NoTextureCache);
+            MaybeExportAstc(image, guest);
+        }
         return true;
     } else {
         return false;
@@ -1643,17 +2782,66 @@ bool TextureCache<P>::TryPartialAstcRefresh(Image& image,
 template <class P>
 bool TextureCache<P>::TryPartialRefresh(Image& image,
                                         std::span<const std::pair<u64, u64>> ranges) {
-    auto copies = UnswizzleImageRanges(*gpu_memory, image.gpu_addr, image.info,
-                                       image.guest_size_bytes, ranges, partial_output,
-                                       partial_scratch);
+    // In batches of about BATCH guest bytes: staging requests that small come from the runtime's
+    // persistent stream buffer, while a larger one gets a new buffer, whose pages fault in as
+    // they are first written (tens of ms for a large sparse image's mapped pages). Batches are
+    // split at multiples of SPLIT, which no swizzle block (at most 512 KiB) straddles.
+    constexpr u64 BATCH = 8_MiB;
+    constexpr u64 SPLIT = 1_MiB;
+    u64 total = 0;
+    for (const auto& [begin, end] : ranges) {
+        total += end > begin ? end - begin : 0;
+    }
+    if (total > BATCH) {
+        std::vector<std::pair<u64, u64>> batch;
+        u64 batch_bytes = 0;
+        const auto flush = [&] {
+            const bool ok = batch.empty() || TryPartialRefreshBatch(image, batch);
+            batch.clear();
+            batch_bytes = 0;
+            return ok;
+        };
+        bool first = true;
+        for (auto [begin, end] : ranges) {
+            while (begin < end) {
+                const u64 split = Common::AlignUp(begin + 1, SPLIT);
+                const u64 piece_end = (std::min)(end, split);
+                batch.emplace_back(begin, piece_end);
+                batch_bytes += piece_end - begin;
+                begin = piece_end;
+                if (batch_bytes >= BATCH && piece_end == split) {
+                    // Only the first batch may report the layout as unhandled: later ones
+                    // have the same layout.
+                    if (!flush() && first) {
+                        return false;
+                    }
+                    first = false;
+                }
+            }
+        }
+        return flush() || !first;
+    }
+    return TryPartialRefreshBatch(image, ranges);
+}
+
+template <class P>
+bool TextureCache<P>::TryPartialRefreshBatch(Image& image,
+                                             std::span<const std::pair<u64, u64>> ranges) {
+    // Decoded straight into the staging buffer.
+    std::optional<decltype(runtime.UploadStagingBuffer(0))> staging_buffer;
+    auto copies = UnswizzleImageRanges(
+        *gpu_memory, image.gpu_addr, image.info, image.guest_size_bytes, ranges,
+        [&](size_t size) {
+            staging_buffer.emplace(runtime.UploadStagingBuffer(size));
+            return std::span<u8>(staging_buffer->mapped_span.data(), size);
+        });
     if (!copies) {
         return false;
     }
     if (copies->empty()) {
         return true;
     }
-    auto staging = runtime.UploadStagingBuffer(partial_output.size());
-    std::memcpy(staging.mapped_span.data(), partial_output.data(), partial_output.size());
+    auto& staging = *staging_buffer;
     if constexpr (requires { image.UploadSparsePages(staging, *copies); }) {
         if (image.IsSparseResident()) {
             // Only into pages that have their own tiles.
@@ -1731,7 +2919,6 @@ void TextureCache<P>::RefreshSparseResident(Image& image,
     if constexpr (requires { image.UpdateResidency({}, {}); }) {
         const auto& layout = image.SparseLayout();
         constexpr u64 Page = 64_KiB;
-        constexpr u64 SmallPage = 4_KiB;
         // The pages to look at: those the dirty ranges touch, or all of them.
         std::vector<u32> pages;
         if (dirty) {
@@ -1753,15 +2940,14 @@ void TextureCache<P>::RefreshSparseResident(Image& image,
         std::vector<u32> bind;
         std::vector<u32> unbind;
         std::vector<u32> mapped_pages;
+        std::optional<VideoCore::FrameDiag::ScopedTimer> scan;
+        scan.emplace(VideoCore::FrameDiag::Counter::SparseScanUs);
         for (const u32 page : pages) {
             // A page is resident when any of its small pages is mapped; reads of the unmapped
             // ones return zero, as the full upload would write.
             const u64 page_begin = u64{page} * Page;
-            bool mapped = false;
-            for (u64 offset = 0; offset < Page && !mapped; offset += SmallPage) {
-                mapped = gpu_memory->GpuToCpuAddress(image.gpu_addr + page_begin + offset)
-                             .has_value();
-            }
+            const bool mapped =
+                gpu_memory->GpuToCpuAddress(image.gpu_addr + page_begin, Page).has_value();
             const bool resident = image.IsPageResident(page);
             if (mapped && !resident) {
                 bind.push_back(page);
@@ -1773,7 +2959,11 @@ void TextureCache<P>::RefreshSparseResident(Image& image,
             }
             mapped_pages.push_back(page);
         }
-        image.UpdateResidency(bind, unbind);
+        scan.reset();
+        {
+            VideoCore::FrameDiag::ScopedTimer bind_timer{VideoCore::FrameDiag::Counter::SparseBindUs};
+            image.UpdateResidency(bind, unbind);
+        }
         // Newly bound, rewritten or remapped pages get their whole page uploaded, if they have
         // their own tile now (an allocation can fail, and the shared zeros must not be written).
         std::vector<std::pair<u64, u64>> upload;
@@ -1793,6 +2983,7 @@ void TextureCache<P>::RefreshSparseResident(Image& image,
         total_used_memory = total_used_memory - image.accounted_bytes + resident;
         image.accounted_bytes = resident;
         if (!upload.empty()) {
+            VideoCore::FrameDiag::ScopedTimer upload_timer{VideoCore::FrameDiag::Counter::SparseUploadUs};
             TryPartialRefresh(image, upload);
         }
     }
@@ -1831,15 +3022,99 @@ void TextureCache<P>::RefreshSparseRegistration(Image& image, ImageId image_id) 
 }
 
 template <class P>
-void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
+bool TextureCache<P>::AliasCopyCovers(const Image& image, const AliasedImage& aliased) const {
+    if (image.info.type != ImageType::e2D || image.info.resources.levels != 1 ||
+        image.info.resources.layers != 1 || image.info.num_samples != 1) {
+        return false;
+    }
+    return std::ranges::any_of(aliased.copies, [&](const ImageCopy& copy) {
+        return copy.dst_subresource.base_level == 0 && copy.dst_subresource.base_layer == 0 &&
+               copy.dst_subresource.num_layers >= 1 && copy.dst_offset.x == 0 &&
+               copy.dst_offset.y == 0 && copy.dst_offset.z == 0 &&
+               copy.extent.width >= image.info.size.width &&
+               copy.extent.height >= image.info.size.height && copy.extent.depth >= 1;
+    });
+}
+
+template <class P>
+void TextureCache<P>::AddAliasCopyRects(const Image& image, const AliasedImage& aliased,
+                                        std::vector<TexelRect>& rects) const {
+    if (image.info.type != ImageType::e2D || image.info.resources.levels != 1 ||
+        image.info.resources.layers != 1 || image.info.num_samples != 1) {
+        return;
+    }
+    for (const ImageCopy& copy : aliased.copies) {
+        if (copy.dst_subresource.base_level != 0 || copy.dst_subresource.base_layer != 0 ||
+            copy.dst_subresource.num_layers < 1 || copy.extent.depth < 1 || copy.dst_offset.x < 0 ||
+            copy.dst_offset.y < 0) {
+            continue;
+        }
+        const u32 x0 = static_cast<u32>(copy.dst_offset.x);
+        const u32 y0 = static_cast<u32>(copy.dst_offset.y);
+        rects.push_back(TexelRect{
+            .x0 = x0,
+            .y0 = y0,
+            .x1 = (std::min)(x0 + copy.extent.width, image.info.size.width),
+            .y1 = (std::min)(y0 + copy.extent.height, image.info.size.height),
+        });
+    }
+}
+
+template <class P>
+std::vector<TexelRect> TextureCache<P>::AliasCopyRects(const Image& image) const {
+    // The aliases SynchronizeAliases copies: those modified after the image.
+    std::vector<TexelRect> rects;
+    for (const AliasedImage& aliased : image.aliased_images) {
+        if (image.modification_tick < slot_images[aliased.id].modification_tick) {
+            AddAliasCopyRects(image, aliased, rects);
+        }
+    }
+    return rects;
+}
+
+template <class P>
+void TextureCache<P>::RefreshContents(Image& image, ImageId image_id,
+                                      std::span<const TexelRect> covered) {
     if (False(image.flags & ImageFlagBits::CpuModified)) {
         // Only upload modified images
         return;
     }
+    if (table_diag.enabled) {
+        ++table_diag.refreshes;
+        table_diag.refresh_bytes += image.guest_size_bytes;
+    }
+    VideoCore::FrameDiag::ScopedTimer refresh_timer{VideoCore::FrameDiag::Counter::RefreshUs};
+    VideoCore::VicDiag::ImageEvent("RAM refresh", image);
+
+    // GPU-address-based alias copies do not cover distinct virtual mappings of a CPU-engine
+    // output. Publish its newest bytes before another view uploads the same physical image.
+    bool physical_alias_dirty = false;
+    const auto vic_range = vic_output_ranges.find(image.cpu_addr);
+    if (vic_range != vic_output_ranges.end() && vic_range->second == image.guest_size_bytes) {
+        ForEachImageInRegion(image.cpu_addr, image.guest_size_bytes, [&](ImageId id, Image& source) {
+            if (id == image_id || source.gpu_addr == image.gpu_addr ||
+                source.cpu_addr != image.cpu_addr || source.guest_size_bytes != image.guest_size_bytes ||
+                !IsDownloadable(source) || True(source.flags & (ImageFlagBits::Remapped | ImageFlagBits::Sparse |
+                    ImageFlagBits::Converted | ImageFlagBits::BcnCached)) ||
+                gpu_memory->GpuToCpuAddress(source.gpu_addr) != source.cpu_addr ||
+                gpu_memory->MaxContinuousRange(source.gpu_addr, source.guest_size_bytes) < source.guest_size_bytes)
+                return false;
+            VideoCore::VicDiag::ImageEvent("physical alias readback", source);
+            physical_alias_dirty = true;
+            return true;
+        });
+    }
+    if (physical_alias_dirty) DownloadMemory(image.cpu_addr, image.guest_size_bytes);
 
     image.flags &= ~ImageFlagBits::CpuModified;
+    // Writes from now on must be seen again.
+    if (!image.released_pages.empty()) {
+        VideoCore::FrameDiag::ScopedTimer restore{VideoCore::FrameDiag::Counter::RestorePagesUs};
+        RestoreReleasedPages(image);
+    }
 
     if (image.sparse_mapping_stale && True(image.flags & ImageFlagBits::Registered)) {
+        VideoCore::FrameDiag::ScopedTimer reregister{VideoCore::FrameDiag::Counter::ReregisterUs};
         if (True(image.flags & ImageFlagBits::Tracked)) {
             UntrackImage(image, image_id);
         }
@@ -1849,7 +3124,23 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         image.flags &= ~ImageFlagBits::Remapped;
     }
     if (False(image.flags & ImageFlagBits::Tracked)) {
+        VideoCore::FrameDiag::ScopedTimer track{VideoCore::FrameDiag::Counter::TrackUs};
         TrackImage(image, image_id);
+    }
+    const bool overwritten =
+        std::ranges::any_of(covered, [&](const TexelRect& rect) {
+            return rect.x0 == 0 && rect.y0 == 0 && rect.x1 >= image.info.size.width &&
+                   rect.y1 >= image.info.size.height;
+        });
+    if (overwritten && !image.bcn && False(image.flags & ImageFlagBits::Sparse)) {
+        // Every texel is replaced by an alias copy right after this (games with dynamic
+        // resolution make a new image per size, each covered by the previous size's): the guest
+        // data would be overwritten unseen.
+        image.contents_uploaded = true;
+        image.partial_refresh = false;
+        image.partial_ranges.clear();
+        VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::UploadsSkippedForAliases);
+        return;
     }
 
     if (image.info.num_samples > 1 && !runtime.CanUploadMSAA()) {
@@ -1857,13 +3148,37 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         runtime.TransitionImageLayout(image);
         return;
     }
-    auto& kledd_stats = Common::Kledd::GetFrameStats();
-    // eden-kledd: "[Kledd] Sparse texture fixes (Nomad)" off = big sparse textures take the old
-    // full-upload path (forrest's unswizzle) again; recorded partial ranges are dropped.
-    const bool sparse_fixes = Settings::values.kledd_sparse_fixes.GetValue();
-    if (!sparse_fixes && False(image.flags & ImageFlagBits::AcceleratedUpload)) {
-        image.partial_ranges.clear();
-        image.partial_refresh = false;
+    if (image.bcn) {
+        VideoCore::FrameDiag::ScopedTimer bcn_refresh{VideoCore::FrameDiag::Counter::BcnRefreshUs};
+        RefreshBcnImage(image);
+        return;
+    }
+    // The guest rewrote this ASTC texture: if its data now is a texture the BCn cache holds (say,
+    // it finished streaming in), the image is replaced by the BCn one on its next use. The refresh
+    // below still runs, so the image is right for whoever uses it before then. Not on the first
+    // upload (the image was just made: the lookup at creation decided), and not for images the
+    // GPU wrote or that share memory with others (a BCn image can't take their copies).
+    const bool rewritten = std::exchange(image.contents_uploaded, true);
+    if (rewritten && IsPixelFormatASTC(image.info.format) &&
+        False(image.flags & ImageFlagBits::GpuModified) &&
+        image.aliased_images.empty() && image.overlapping_images.empty() &&
+        MatchBcnEntry(image.info, image.gpu_addr, image.header_levels_first,
+                      image.header_levels_end)
+                .entry != nullptr) {
+        BcnCache::Get()->Count(BcnCache::Event::Upgraded);
+        image.bcn_replace = true;
+        ImageNeedsCheck(image);
+        if (VideoCore::FrameDiag::Enabled()) {
+            const std::shared_ptr<const BcnCacheEntry> entry =
+                MatchBcnEntry(image.info, image.gpu_addr, image.header_levels_first,
+                              image.header_levels_end)
+                    .entry;
+            LOG_INFO(HW_GPU, "BCn upgrade: {} {}x{} levels {} at 0x{:x} -> entry {:016x} format {} "
+                             "swizzle {}",
+                     image.info.format, image.info.size.width, image.info.size.height,
+                     image.info.resources.levels, image.gpu_addr, entry->key,
+                     static_cast<u32>(entry->format), static_cast<u32>(entry->swizzle));
+        }
     }
     if constexpr (requires { image.IsSparseResident(); }) {
         if (image.IsSparseResident()) {
@@ -1887,10 +3202,16 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
                                           ImageFlagBits::AcceleratedUpload |
                                           ImageFlagBits::AsynchronousDecode |
                                           ImageFlagBits::Rescaled;
-    if (!sparse_fixes) {
-        image.partial_ranges.clear();
-        image.partial_refresh = false;
-    } else if (image.partial_refresh) {
+    if (!image.partial_refresh && !covered.empty() && !image.bcn &&
+        False(image.flags & not_partial) && False(image.flags & ImageFlagBits::Sparse)) {
+        // Only the blocks the alias copies that follow leave (partly) unwritten.
+        if (const auto ranges = UncoveredBlockRanges(image.info, covered);
+            ranges && TryPartialRefresh(image, *ranges)) {
+            VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::UploadsSkippedForAliases);
+            return;
+        }
+    }
+    if (image.partial_refresh) {
         auto ranges = std::move(image.partial_ranges);
         image.partial_ranges.clear();
         image.partial_refresh = false;
@@ -1901,39 +3222,556 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         return;
     }
     if (True(image.flags & ImageFlagBits::AsynchronousDecode)) {
-        kledd_stats.async_decodes.fetch_add(1, std::memory_order_relaxed);
         QueueAsyncDecode(image, image_id);
         return;
     }
 
-    // eden-kledd: once a big pool has been uploaded in full (the first time through forrest's
-    // path below), later writes and remaps only upload the z groups they touched.
-    if (False(image.flags & ImageFlagBits::IsDecoding) && KleddTryDeltaUpload(image, image_id)) {
-        kledd_stats.uploads.fetch_add(1, std::memory_order_relaxed);
+    const bool gpu_unswizzle_enabled = Settings::values.gpu_unswizzle_enabled.GetValue();
+
+    if (gpu_unswizzle_enabled &&
+        IsPixelFormatBCn(image.info.format) &&
+        image.info.type == ImageType::e3D &&
+        image.info.resources.levels == 1 &&
+        image.info.resources.layers == 1 &&
+        MapSizeBytes(image) >= gpu_unswizzle_maxsize &&
+        False(image.flags & ImageFlagBits::GpuModified)) {
+
+        QueueAsyncUnswizzle(image, image_id);
         return;
     }
-    if (True(image.flags & ImageFlagBits::IsDecoding) && KleddFindWatch(image_id) != nullptr) {
-        // eden-kledd: an upload of this watched image is still running in the background.
-        // Its newer writes stay marked in the watch; refresh again once it is done.
-        image.flags |= ImageFlagBits::CpuModified;
-        return;
-    }
-    if (True(image.flags & ImageFlagBits::SparseUpload)) {
-        kledd_stats.async_unswizzles.fetch_add(1, std::memory_order_relaxed);
-        if ( async_unswizzle_mode == Settings::AsyncUnswizzleMode::Off ) {
-            ProcessSparseTexture(image, image_id);
-        }
-        else {
-            QueueAsyncUnswizzle(image, image_id);
-        }
-        return;
-    }
-    kledd_stats.uploads.fetch_add(1, std::memory_order_relaxed);
-    kledd_stats.upload_bytes.fetch_add(MapSizeBytes(image), std::memory_order_relaxed);
-    KleddNoteBigUpload(image);
+    image.unswizzle_on_gpu = UseGpuUnswizzle(image);
+    std::optional<VideoCore::FrameDiag::ScopedTimer> staging_timer{
+        std::in_place, VideoCore::FrameDiag::Counter::UploadStagingUs};
     auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));
+    staging_timer.reset();
     UploadImageContents(image, staging);
+    image.unswizzle_on_gpu = false;
     runtime.InsertUploadMemoryBarrier();
+}
+
+template <class P>
+bool TextureCache<P>::UseGpuUnswizzle(const Image& image) const {
+    // Large uncompressed 2D uploads (a video frame each frame, say): the CPU unswizzle of
+    // megabytes per upload is replaced by a copy of the guest bytes and a compute pass, recorded
+    // before the work that uses the image (not asynchronous: the same data, the same frame).
+    static const bool disabled = std::getenv("EDEN_NO_GPU_UNSWIZZLE_2D") != nullptr;
+    if constexpr (requires { image.CanUnswizzleOnGpu(); }) {
+        return !disabled && image.guest_size_bytes >= GPU_UNSWIZZLE_2D_MIN_BYTES &&
+               False(image.flags & (ImageFlagBits::AcceleratedUpload | ImageFlagBits::Converted |
+                                    ImageFlagBits::Sparse)) &&
+               image.CanUnswizzleOnGpu();
+    } else {
+        return false;
+    }
+}
+
+template <class P>
+BcnMatch TextureCache<P>::MatchBcnEntry(const ImageInfo& info, GPUVAddr gpu_addr,
+                                       u32 levels_first, u32 levels_end) {
+    VideoCore::FrameDiag::ScopedTimer timer{VideoCore::FrameDiag::Counter::BcnLookupUs};
+    const std::shared_ptr<BcnCache> cache = BcnCache::Get();
+    if (cache == nullptr || !IsPixelFormatASTC(info.format) || info.type != ImageType::e2D ||
+        info.num_samples != 1 || info.is_sparse) {
+        return {};
+    }
+    const u32 num_levels = static_cast<u32>(info.resources.levels);
+    levels_end = (std::min)(levels_end, num_levels);
+    // Entries in formats this GPU can't use are left alone (the texture is decoded as usual).
+    const auto fits = [&](const BcnCacheEntry& entry) {
+        if constexpr (requires { runtime.SupportsBcnFormat(entry.format); }) {
+            if (!runtime.SupportsBcnFormat(entry.format)) {
+                return false;
+            }
+        }
+        // The ASTC block size too (when the pack recorded it): equal bytes and hashes in another
+        // block size decode to another texture.
+        if (entry.astc_block_width != 0 &&
+            (entry.astc_block_width != DefaultBlockWidth(info.format) ||
+             entry.astc_block_height != DefaultBlockHeight(info.format))) {
+            return false;
+        }
+        return entry.width == info.size.width && entry.height == info.size.height &&
+               entry.levels == num_levels &&
+               entry.layers == static_cast<u32>(info.resources.layers) &&
+               entry.srgb == IsPixelFormatSRGB(info.format);
+    };
+    // Guest hashes read the guest bytes in order, so they're computed in place when the texture
+    // is contiguous in memory.
+    const size_t guest_size = CalculateGuestSizeInBytes(info);
+    std::span<const u8> guest;
+    if (const u8* const pointer = std::as_const(*gpu_memory).GetSpan(gpu_addr, guest_size)) {
+        guest = {pointer, guest_size};
+    } else {
+        bcn_lookup_buffer.resize_destructive(guest_size);
+        gpu_memory->ReadBlockUnsafe(gpu_addr, bcn_lookup_buffer.data(), guest_size);
+        guest = {bcn_lookup_buffer.data(), guest_size};
+    }
+    const auto level_hashes = [](const AstcTextureAnalysis& analysis) {
+        std::vector<std::vector<u64>> hashes;
+        for (const AstcLevelState& level : analysis.levels) {
+            hashes.push_back(level.layer_hashes);
+        }
+        return hashes;
+    };
+    // Only the whole texture, every level, byte for byte: anything else (a texture still being
+    // streamed in, a different one) is the guest's own ASTC data.
+    const auto hashed = AnalyzeAstcGuest(info, guest, {}, false);
+    if (!hashed) {
+        return {};
+    }
+    const auto hashes = level_hashes(*hashed);
+    if (auto entry = cache->FindByLevels(hashes)) {
+        return fits(*entry) ? BcnMatch{std::move(entry), 0, num_levels} : BcnMatch{};
+    }
+    // The levels the texture's views sample are enough: the others can't be read, and are
+    // checked when a view first reaches them (VerifyBcnLevels).
+    if (levels_first < levels_end && (levels_first > 0 || levels_end < num_levels)) {
+        if (auto entry = cache->FindByLevelRange(hashes, levels_first, levels_end, fits)) {
+            return {std::move(entry), levels_first, levels_end};
+        }
+    }
+    return {};
+}
+
+template <class P>
+bool TextureCache<P>::DropBcnImage(ImageId image_id) {
+    Image& image = slot_images[image_id];
+    if (!image.bcn) {
+        return false;
+    }
+    if (True(image.flags & ImageFlagBits::Tracked)) {
+        UntrackImage(image, image_id);
+    }
+    UnregisterImage(image_id);
+    DeleteImage(image_id);
+    return true;
+}
+
+template <class P>
+void TextureCache<P>::CopyFromGuestImage(Image& dst, const Image& src,
+                                         std::span<const ImageCopy> copies) {
+    // A BCn image is the guest's texture as the CPU wrote it (a copy never writes into one, and
+    // the GPU can't render to ASTC), so its guest memory holds its data. Not registered: it is
+    // made for this copy and destroyed once the GPU is done with it.
+    Image guest{runtime, src.info, src.gpu_addr, src.cpu_addr};
+    auto staging = runtime.UploadStagingBuffer(MapSizeBytes(guest));
+    UploadImageContents(guest, staging);
+    runtime.InsertUploadMemoryBarrier();
+    guest.used_by_commands = true;
+    NoteWriteRecorded(dst, "BCn guest data copy");
+    std::vector<ImageCopy> image_copies(copies.begin(), copies.end());
+    if (GetFormatType(dst.info.format) != GetFormatType(guest.info.format)) {
+        UNIMPLEMENTED_MSG("Copy of a BCn image's guest data into {}", dst.info.format);
+    } else if constexpr (HAS_EMULATED_COPIES) {
+        if (!runtime.CanImageBeCopied(dst, guest)) {
+            runtime.EmulateCopyImage(dst, guest, image_copies);
+        } else {
+            runtime.CopyImage(dst, guest, image_copies);
+        }
+    } else {
+        runtime.CopyImage(dst, guest, image_copies);
+    }
+    sentenced_images.Push(std::move(guest));
+}
+
+template <class P>
+void TextureCache<P>::VerifyBcnLevels(Image& image, u32 first, u32 end) {
+    const u32 num_levels = static_cast<u32>(image.info.resources.levels);
+    end = (std::min)(end, num_levels);
+    if (!image.bcn || image.bcn_replace || first >= end ||
+        (first >= image.bcn_verified_first && end <= image.bcn_verified_end)) {
+        return;
+    }
+    // Verified levels stay one range: everything between is checked too.
+    const u32 new_first = (std::min)(first, image.bcn_verified_first);
+    const u32 new_end = (std::max)(end, image.bcn_verified_end);
+    std::vector<u8> guest(image.guest_size_bytes);
+    gpu_memory->ReadBlockUnsafe(image.gpu_addr, guest.data(), guest.size());
+    for (u32 level = new_first; level < new_end; ++level) {
+        if (level >= image.bcn_verified_first && level < image.bcn_verified_end) {
+            continue;
+        }
+        const auto analysis =
+            AnalyzeAstcGuest(image.info, guest, static_cast<s32>(level), false);
+        if (!analysis || analysis->levels[level].layer_hashes != image.bcn->guest_hashes[level]) {
+            // The game samples a level that isn't the cached one: back to its ASTC data.
+            BcnCache::Get()->Count(BcnCache::Event::Stale);
+            image.bcn_replace = true;
+            ImageNeedsCheck(image);
+            if (VideoCore::FrameDiag::Enabled()) {
+                LOG_INFO(HW_GPU, "BCn: level {} of {} {}x{} at 0x{:x} isn't the cached one when "
+                                 "the game first samples it",
+                         level, image.info.format, image.info.size.width,
+                         image.info.size.height, image.gpu_addr);
+            }
+            return;
+        }
+    }
+    image.bcn_verified_first = new_first;
+    image.bcn_verified_end = new_end;
+}
+
+template <class P>
+bool TextureCache<P>::BcnCacheHolds(const ImageInfo& info, std::span<const u8> guest) {
+    const std::shared_ptr<BcnCache> cache = BcnCache::Get();
+    if (cache == nullptr) {
+        return false;
+    }
+    const auto analysis = AnalyzeAstcGuest(info, guest, {}, false);
+    if (!analysis) {
+        return false;
+    }
+    std::vector<std::vector<u64>> hashes;
+    for (const AstcLevelState& level : analysis->levels) {
+        hashes.push_back(level.layer_hashes);
+    }
+    return cache->FindByLevels(hashes) != nullptr;
+}
+
+template <class P>
+BcnCreation TextureCache<P>::FindBcnReplacement(const ImageInfo& info, GPUVAddr gpu_addr) {
+    const std::shared_ptr<BcnCache> cache = BcnCache::Get();
+    if (cache == nullptr || bcn_creation_blocked || !IsPixelFormatASTC(info.format)) {
+        return {};
+    }
+    // Overlapping images would be copied into the new one, which a BCn image can't take.
+    if (!join_copies_to_do.empty() || !join_left_aliased_ids.empty() ||
+        !join_right_aliased_ids.empty()) {
+        cache->Count(BcnCache::Event::Rejected);
+        return {};
+    }
+    BcnMatch match =
+        MatchBcnEntry(info, gpu_addr, creating_view_levels_first, creating_view_levels_end);
+    if (match.entry == nullptr) {
+        cache->Count(BcnCache::Event::CreatedMiss);
+        return {};
+    }
+    cache->Count(BcnCache::Event::CreatedHit);
+    return {std::move(match.entry), std::vector<u8>(static_cast<size_t>(info.resources.levels), 2),
+            match.first, match.end};
+}
+
+template <class P>
+void TextureCache<P>::RefreshBcnImage(Image& image) {
+    // Its files were replaced while the game runs: recreate it from the new entry.
+    if (image.bcn->retired) {
+        image.bcn_replace = true;
+        ImageNeedsCheck(image);
+        return;
+    }
+    if constexpr (requires(BcnPayload* file) {
+                      runtime.UploadBcn(image, *image.bcn, file, std::span<const u8>{});
+                  }) {
+        const std::shared_ptr<BcnCache> cache = BcnCache::Get();
+        const BcnCacheEntry& entry = *image.bcn;
+        const u32 num_levels = static_cast<u32>(image.info.resources.levels);
+        // Per level: 0 = upload zeros, 1 = upload from the cache, 2 = leave as is.
+        std::vector<u8> sources(num_levels, 2);
+        if (!image.bcn_uploaded) {
+            for (u32 level = 0; level < num_levels; ++level) {
+                sources[level] = image.bcn_levels[level] == 0 ? 0 : 1;
+            }
+        } else {
+            // Only the levels the guest wrote since the last refresh need checking.
+            std::vector<u8> touched(num_levels, image.partial_refresh ? 0 : 1);
+            if (image.partial_refresh) {
+                const auto swizzles = FullUploadSwizzles(image.info);
+                const u64 layer_size = CalculateLayerSize(image.info);
+                const u32 num_layers = static_cast<u32>(image.info.resources.layers);
+                const u64 layer_stride = num_layers > 1 ? image.info.layer_stride : layer_size;
+                for (const auto& [begin, end] : image.partial_ranges) {
+                    for (u32 level = 0; level < num_levels; ++level) {
+                        const u64 level_begin = swizzles[level].buffer_offset;
+                        const u64 level_end = level + 1 < num_levels
+                                                  ? swizzles[level + 1].buffer_offset
+                                                  : layer_size;
+                        for (u32 layer = 0; layer < num_layers; ++layer) {
+                            const u64 base = layer * layer_stride;
+                            if (begin < base + level_end && end > base + level_begin) {
+                                touched[level] = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            image.partial_ranges.clear();
+            image.partial_refresh = false;
+            // Levels no view samples (a game streaming them in) are checked when one first does
+            // (VerifyBcnLevels): only the written levels that are verified are read and hashed.
+            for (u32 level = 0; level < num_levels; ++level) {
+                touched[level] &= level >= image.bcn_verified_first &&
+                                  level < image.bcn_verified_end;
+            }
+            std::vector<u8> guest;
+            if (std::ranges::any_of(touched, [](u8 level) { return level != 0; })) {
+                guest.resize(image.guest_size_bytes);
+                gpu_memory->ReadBlockUnsafe(image.gpu_addr, guest.data(), guest.size());
+            }
+            for (u32 level = 0; level < num_levels; ++level) {
+                if (!touched[level]) {
+                    continue;
+                }
+                const auto analysis =
+                    AnalyzeAstcGuest(image.info, guest, static_cast<s32>(level), false);
+                const bool equal =
+                    analysis && analysis->levels[level].layer_hashes == entry.guest_hashes[level];
+                // A level that isn't the cached one any more (rewritten, or a different texture
+                // streamed into this memory): the image goes back to the guest's ASTC data.
+                if (!equal) {
+                    cache->Count(BcnCache::Event::Stale);
+                    image.bcn_replace = true;
+                    ImageNeedsCheck(image);
+                    return;
+                }
+            }
+        }
+        if (std::ranges::all_of(sources, [](u8 source) { return source == 2; })) {
+            return;
+        }
+        std::optional<BcnPayload> payload;
+        if (std::ranges::any_of(sources, [](u8 source) { return source == 1; })) {
+            VideoCore::FrameDiag::ScopedTimer open{VideoCore::FrameDiag::Counter::BcnOpenUs};
+            payload = cache->OpenPayload(entry);
+        }
+        bool uploaded;
+        {
+            VideoCore::FrameDiag::ScopedTimer upload{VideoCore::FrameDiag::Counter::BcnUploadUs};
+            uploaded = runtime.UploadBcn(image, entry, payload ? &*payload : nullptr, sources);
+        }
+        if (!uploaded) {
+            image.bcn_replace = true;
+            ImageNeedsCheck(image);
+            return;
+        }
+        runtime.InsertUploadMemoryBarrier();
+        image.bcn_uploaded = true;
+        if (VideoCore::FrameDiag::Enabled()) {
+            using Kind = BcnCache::PrefetchStatus::Kind;
+            const BcnCache::PrefetchStatus status = cache->GetPrefetchStatus(entry.key);
+            switch (status.kind) {
+            case Kind::Ready:
+                VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::BcnPrefetchReady);
+                break;
+            case Kind::Pending:
+                VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::BcnPrefetchPending);
+                break;
+            case Kind::Never: {
+                VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::BcnPrefetchNever);
+                static auto window = std::chrono::steady_clock::now();
+                static int logged = 0;
+                if (const auto now = std::chrono::steady_clock::now();
+                    now - window > std::chrono::seconds(1)) {
+                    window = now;
+                    logged = 0;
+                }
+                if (logged++ < 30) {
+                    LOG_INFO(HW_GPU, "BCn texture {:016x} uploaded without prefetch ({}x{})",
+                             entry.key, entry.width, entry.height);
+                }
+                break;
+            }
+            }
+            if (status.kind != Kind::Never) {
+                VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::BcnPrefetchLeadMs,
+                                          static_cast<u64>(status.queued_ms_ago));
+            }
+        }
+    } else {
+        image.bcn_replace = true;
+        ImageNeedsCheck(image);
+    }
+}
+
+template <class P>
+void TextureCache<P>::MaybeExportAstc(Image& image, std::span<const u8> guest) {
+    image.export_pending = false;
+    if (BcnExportDir().empty() || !IsPixelFormatASTC(image.info.format)) {
+        return;
+    }
+    // Not exported yet: a texture is only exported once its data stops changing (ExportStableAstc).
+    const u64 hash = HashBytes(guest);
+    if (astc_levels_offered.contains(hash)) {
+        return; // these exact bytes were handled already
+    }
+    image.export_pending = true;
+    AstcExportCandidate& candidate = astc_export_candidates[image.gpu_addr];
+    if (candidate.hash != hash || candidate.gpu_memory != gpu_memory) {
+        candidate = AstcExportCandidate{
+            .info = image.info,
+            .gpu_memory = gpu_memory,
+            .hash = hash,
+            .since = std::chrono::steady_clock::now(),
+        };
+    }
+}
+
+template <class P>
+void TextureCache<P>::ExportStableAstc() {
+    static constexpr auto StableFor = std::chrono::seconds(2);
+    static constexpr size_t MaxCandidates = 4096;
+    if (astc_export_candidates.empty() || frame_tick % 30 != 0) {
+        return;
+    }
+    const std::string dir = BcnExportDir();
+    if (dir.empty()) {
+        astc_export_candidates.clear();
+        return;
+    }
+    const auto same_layout = [](const ImageInfo& a, const ImageInfo& b) {
+        return a.format == b.format && a.type == b.type && a.size == b.size &&
+               a.resources.levels == b.resources.levels &&
+               a.resources.layers == b.resources.layers && a.block == b.block &&
+               a.tile_width_spacing == b.tile_width_spacing && a.layer_stride == b.layer_stride;
+    };
+    // With read feedback, a texture is exported once a shader has read every level since its last
+    // write: then the data is the one the game uses. Without (no shader reports), once draws have
+    // carried every level and the data has stayed the same for a while.
+    bool feedback = false;
+    if constexpr (requires { runtime.GetReadFeedback(); }) {
+        feedback = runtime.GetReadFeedback() != nullptr;
+    }
+    const bool diag = feedback && ReadFeedbackDiag();
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<u8> guest;
+    for (auto it = astc_export_candidates.begin(); it != astc_export_candidates.end();) {
+        auto& [gpu_addr, candidate] = *it;
+        if (!feedback && now - candidate.since < StableFor) {
+            ++it;
+            continue;
+        }
+        // The texture must still exist with this layout: its memory may hold another one now.
+        Image* alive = nullptr;
+        const u32 all_levels = (u32{1} << candidate.info.resources.levels) - 1;
+        bool all_levels_used = false;
+        bool all_levels_read = false;
+        u32 levels_read = 0;
+        ForEachImageInRegionGPU(candidate.gpu_memory->GetID(), gpu_addr, 1,
+                                [&](ImageId, Image& image) {
+                                    if (image.gpu_addr == gpu_addr &&
+                                        same_layout(image.info, candidate.info)) {
+                                        alive = &image;
+                                        all_levels_used =
+                                            (image.levels_sampled_since_write & all_levels) ==
+                                            all_levels;
+                                        levels_read = image.levels_read_since_write & all_levels;
+                                        all_levels_read = levels_read == all_levels;
+                                        return true;
+                                    }
+                                    return false;
+                                });
+        if (!alive) {
+            it = astc_export_candidates.erase(it);
+            continue;
+        }
+        // With feedback, a texture the BCn cache already holds is dropped at once: while it waits
+        // for reads, its draws use the feedback pipelines for nothing. (One that was still
+        // streaming in when its image was made is often a cached texture once it settles.)
+        if (feedback && !all_levels_read && !candidate.cache_checked) {
+            candidate.cache_checked = true;
+            guest.resize(CalculateGuestSizeInBytes(candidate.info));
+            candidate.gpu_memory->ReadBlockUnsafe(gpu_addr, guest.data(), guest.size());
+            if (BcnCacheHolds(candidate.info, guest)) {
+                alive->export_pending = false;
+                it = astc_export_candidates.erase(it);
+                continue;
+            }
+        }
+        if (feedback) {
+            // Levels are saved as shaders read them (SaveAstcLevels): a texture still being
+            // streamed in saves the levels it has drawn, and its sharper ones once they're drawn
+            // too. Levels never read (never loaded, or another texture's leftovers) aren't.
+            if (alive->last_write_seq != candidate.offered_write_seq) {
+                // Levels written since they were offered are offered again once read.
+                for (u32 level = 0; level < MAX_MIP_LEVELS; ++level) {
+                    if (alive->level_write_seq[level] > candidate.offered_write_seq) {
+                        candidate.offered &= ~(1U << level);
+                    }
+                }
+                candidate.offered_write_seq = alive->last_write_seq;
+            }
+            const u32 fresh = levels_read & ~candidate.offered;
+            // Diagnostics read the guest data only for what they log: a texture once draws
+            // carried every level (settled), and once if no shader read any of them.
+            const bool settles = diag && all_levels_used && !candidate.settled;
+            const bool unread =
+                diag && all_levels_used && levels_read == 0 && !candidate.unread_checked;
+            if (fresh != 0 || settles || unread) {
+                guest.resize(CalculateGuestSizeInBytes(candidate.info));
+                candidate.gpu_memory->ReadBlockUnsafe(gpu_addr, guest.data(), guest.size());
+            }
+            if (diag) {
+                const u64 hash = fresh != 0 || settles || unread ? HashBytes(guest) : 0;
+                if (settles) {
+                    candidate.settled = true;
+                    if (settled_seen.insert(hash).second) {
+                        ++(all_levels_read ? settled_read : settled_unread);
+                    }
+                }
+                // Draws carried every level, but no shader has read any since the last write.
+                // Logged once, and kept aside to check what it holds.
+                if (unread) {
+                    candidate.unread_checked = true;
+                }
+                if (unread && !BcnCacheHolds(candidate.info, guest)) {
+                    candidate.prevented = true;
+                    LOG_INFO(HW_GPU,
+                             "BCn export prevented: never read since written ({:016x} {} {}x{} "
+                             "levels {} at 0x{:x})",
+                             hash, candidate.info.format, candidate.info.size.width,
+                             candidate.info.size.height, candidate.info.resources.levels,
+                             gpu_addr);
+                    WriteAstcGuestExport(candidate.info, guest, hash, dir + "/prevented");
+                }
+                if (fresh != 0 && candidate.prevented) {
+                    LOG_INFO(HW_GPU, "BCn export after all: read later ({:016x})", hash);
+                }
+            }
+            if (fresh != 0) {
+                SaveAstcLevels(candidate.info, guest, levels_read, dir);
+                candidate.offered |= levels_read;
+                if (candidate.offered == all_levels) {
+                    astc_levels_offered.insert(HashBytes(guest));
+                }
+            }
+            if (candidate.offered == all_levels) {
+                alive->export_pending = false;
+                it = astc_export_candidates.erase(it);
+            } else {
+                ++it;
+            }
+            continue;
+        }
+        // Only data the game uses: until draws have sampled every level since the last write,
+        // some level may not be loaded yet (streaming leaves it out of the headers' range, and
+        // a texture streamed into reused memory isn't drawn until it's loaded): it may hold
+        // another texture's leftovers. Checked again later.
+        if (!all_levels_used) {
+            candidate.since = now;
+            ++it;
+            continue;
+        }
+        guest.resize(CalculateGuestSizeInBytes(candidate.info));
+        candidate.gpu_memory->ReadBlockUnsafe(gpu_addr, guest.data(), guest.size());
+        const u64 hash = HashBytes(guest);
+        if (hash != candidate.hash) {
+            candidate.hash = hash; // still changing: wait again
+            candidate.since = now;
+            ++it;
+            continue;
+        }
+        // Only textures the cache lacks: one that was still streaming in when its image was made
+        // is often a cached texture once it settles. Every level was drawn, so all are saved
+        // (those holding whole, valid data).
+        if (!BcnCacheHolds(candidate.info, guest)) {
+            SaveAstcLevels(candidate.info, guest, all_levels, dir);
+        }
+        astc_levels_offered.insert(hash);
+        alive->export_pending = false;
+        it = astc_export_candidates.erase(it);
+    }
+    if (astc_export_candidates.size() > MaxCandidates) {
+        astc_export_candidates.clear(); // a runaway game: drop them rather than grow
+    }
 }
 
 // EDEN_TEX_GARBAGE=1: valid ASTC data never uses reserved block encodings, but random memory does
@@ -1966,9 +3804,9 @@ void TextureCache<P>::ReportAstcGarbage(const Image& image, std::span<const u8> 
             ++reserved;
         }
     }
-    static std::mutex mutex;
+    static std::mutex garbage_mutex;
     static std::unordered_map<GPUVAddr, u32> uploads_with_garbage;
-    std::scoped_lock lock{mutex};
+    std::scoped_lock lock{garbage_mutex};
     auto it = uploads_with_garbage.find(image.gpu_addr);
     const bool had_garbage = it != uploads_with_garbage.end();
     if (reserved == 0 && !had_garbage) {
@@ -1987,563 +3825,30 @@ void TextureCache<P>::ReportAstcGarbage(const Image& image, std::span<const u8> 
 }
 
 template <class P>
-void TextureCache<P>::KleddRefreshWatchedPools() {
-    // eden-kledd: with delta upload on, Metroid Prime 4's streamed texture pools only get the z
-    // groups the write watch noticed. Textures in them (Samus, the boss) went black or stale,
-    // while delta off (full uploads) showed them fine, so the watch seems to miss some writes.
-    // Safety net: each frame one group of one pool is marked written, cycling through all of
-    // them (6 pools x 63 groups = a full pass every ~3 s at 120 FPS), and the delta path then
-    // re-reads that group from guest memory. 2-5 MiB per frame instead of a full pool.
-    if (kledd_watches.empty() || !Settings::values.kledd_delta_upload.GetValue() ||
-        !Settings::values.kledd_delta_refresh.GetValue()) {
-        kledd_followups.clear();
-        return;
-    }
-
-    // After-door re-reads first: the remapped groups, 0.25 s and 1 s after the remap
-    if (!kledd_followups.empty()) {
-        const auto now = std::chrono::steady_clock::now();
-        std::erase_if(kledd_followups, [&](const KleddFollowUp& follow_up) {
-            if (now < follow_up.due) {
-                return false;
-            }
-            KleddWatch* watch = KleddFindWatch(follow_up.image_id);
-            if (!watch) {
-                return true; // the pool is gone
-            }
-            Image& image = slot_images[follow_up.image_id];
-            if (!watch->complete || True(image.flags & ImageFlagBits::IsDecoding) ||
-                True(image.flags & ImageFlagBits::GpuModified)) {
-                return false; // busy: try again next frame
-            }
-            for (u32 group = follow_up.group_begin;
-                 group < follow_up.group_end && group < watch->dirty.size(); ++group) {
-                watch->dirty[group] = 1;
-                ++kledd_followup_count;
-            }
-            image.flags |= ImageFlagBits::CpuModified;
-            return true;
-        });
-    }
-
-    // Several groups per frame (setting), round-robin over the pools: one group of one pool per
-    // step. A pool that is busy (upload in flight, GPU-written) is passed over for this frame
-    // but keeps its cursor, so its next group is retried next frame instead of a lap later.
-    const u32 budget =
-        std::clamp<u32>(Settings::values.kledd_delta_refresh_speed.GetValue(), 1U, 16U);
-    auto it = kledd_watches.find(kledd_refresh_image);
-    if (it == kledd_watches.end()) {
-        it = kledd_watches.begin();
-    }
-    u32 marked = 0;
-    const size_t max_steps = kledd_watches.size() * budget;
-    for (size_t step = 0; step < max_steps && marked < budget; ++step) {
-        KleddWatch& watch = it->second;
-        Image& image = slot_images[it->first];
-        if (watch.complete && !watch.dirty.empty() &&
-            False(image.flags & ImageFlagBits::IsDecoding) &&
-            False(image.flags & ImageFlagBits::GpuModified)) {
-            if (watch.refresh_cursor >= watch.dirty.size()) {
-                watch.refresh_cursor = 0;
-            }
-            watch.dirty[watch.refresh_cursor] = 1;
-            ++watch.refresh_cursor;
-            image.flags |= ImageFlagBits::CpuModified;
-            ++kledd_refresh_count;
-            ++marked;
-        }
-        if (++it == kledd_watches.end()) {
-            it = kledd_watches.begin();
-        }
-    }
-    kledd_refresh_image = it->first;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (now - kledd_refresh_log > std::chrono::seconds(10)) {
-        if (kledd_refresh_count > 0 || kledd_followup_count > 0) {
-            LOG_INFO(HW_GPU,
-                     "[Kledd] delta refresh: {} z groups re-read in the last 10 s, {} of them "
-                     "after doors ({} pools, speed {})",
-                     kledd_refresh_count + kledd_followup_count, kledd_followup_count,
-                     kledd_watches.size(),
-                     Settings::values.kledd_delta_refresh_speed.GetValue());
-        }
-        kledd_refresh_count = 0;
-        kledd_followup_count = 0;
-        kledd_refresh_log = now;
-    }
-}
-
-template <class P>
-typename TextureCache<P>::KleddWatch* TextureCache<P>::KleddFindWatch(ImageId image_id) {
-    if (kledd_watches.empty()) {
-        return nullptr;
-    }
-    const auto it = kledd_watches.find(image_id);
-    return it == kledd_watches.end() ? nullptr : &it->second;
-}
-
-template <class P>
-template <typename Func>
-void TextureCache<P>::KleddForEachGroupRange(ImageId image_id, const ImageBase& image,
-                                             const KleddWatch& watch, u32 group, Func&& func) {
-    // The groups partition the image's pages: a page straddling two groups belongs to the lower
-    // one, so every page is counted exactly once whichever groups are protected. Non-sparse
-    // images are one contiguous CPU range; sparse images are split by their map views, which
-    // are page aligned on both sides.
-    constexpr u64 page = Core::Memory::YUZU_PAGESIZE;
-    const bool sparse = True(image.flags & ImageFlagBits::Sparse);
-    const u64 base = sparse ? image.gpu_addr : image.cpu_addr;
-    const u64 image_end = base + image.guest_size_bytes;
-    const u64 begin = group == 0
-                          ? base
-                          : (std::min)(Common::AlignUp(base + group * watch.group_bytes, page),
-                                       image_end);
-    const u64 end = group + 1 >= watch.num_groups
-                        ? image_end
-                        : (std::min)(Common::AlignUp(base + (group + 1) * watch.group_bytes, page),
-                                     image_end);
-    if (end <= begin) {
-        return;
-    }
-    if (!sparse) {
-        func(static_cast<DAddr>(begin), static_cast<size_t>(end - begin));
-        return;
-    }
-    const auto it = sparse_views.find(image_id);
-    if (it == sparse_views.end()) {
-        return;
-    }
-    for (const auto map_view_id : it->second) {
-        const ImageMapView& map = slot_map_views[map_view_id];
-        const u64 seg_begin = (std::max)(static_cast<u64>(map.gpu_addr), begin);
-        const u64 seg_end = (std::min)(static_cast<u64>(map.gpu_addr + map.size), end);
-        if (seg_end <= seg_begin) {
-            continue;
-        }
-        func(static_cast<DAddr>(map.cpu_addr + (seg_begin - map.gpu_addr)),
-             static_cast<size_t>(seg_end - seg_begin));
-    }
-}
-
-template <class P>
-void TextureCache<P>::KleddTrackGroups(ImageId image_id, const ImageBase& image,
-                                       KleddWatch& watch, bool track) {
-    if (track) {
-        // The remapped groups are unprotected right now, so their views can change freely
-        KleddRebuildViews(image_id, image, watch);
-    }
-    for (u32 group = 0; group < watch.num_groups; ++group) {
-        if ((watch.tracked[group] != 0) == track) {
-            continue;
-        }
-        KleddForEachGroupRange(image_id, image, watch, group, [&](DAddr addr, size_t size) {
-            device_memory.UpdatePagesCachedCount(addr, size, track ? 1 : -1);
-        });
-        watch.tracked[group] = track ? 1 : 0;
-    }
-}
-
-template <class P>
-void TextureCache<P>::KleddMarkGroups(ImageId image_id, const ImageBase& image, KleddWatch& watch,
-                                      u64 offset_begin, u64 offset_end) {
-    if (offset_begin >= offset_end) {
-        return;
-    }
-    const u32 first = static_cast<u32>(offset_begin / watch.group_bytes);
-    const u32 last = (std::min)(static_cast<u32>((offset_end - 1) / watch.group_bytes),
-                                watch.num_groups - 1);
-    for (u32 group = first; group <= last; ++group) {
-        watch.dirty[group] = 1;
-        if (watch.tracked[group] != 0) {
-            KleddForEachGroupRange(image_id, image, watch, group, [&](DAddr addr, size_t bytes) {
-                device_memory.UpdatePagesCachedCount(addr, bytes, -1);
-            });
-            watch.tracked[group] = 0;
-        }
-    }
-}
-
-template <class P>
-void TextureCache<P>::KleddMarkRemapped(ImageId image_id, const ImageBase& image,
-                                        KleddWatch& watch, GPUVAddr gpu_addr, size_t size) {
-    const u64 image_begin = image.gpu_addr;
-    const u64 image_end = image_begin + image.guest_size_bytes;
-    const u64 begin = (std::max)(static_cast<u64>(gpu_addr), image_begin);
-    const u64 end = (std::min)(static_cast<u64>(gpu_addr + size), image_end);
-    if (begin >= end) {
-        return;
-    }
-    watch.dirty_by_remap++;
-    KleddMarkGroups(image_id, image, watch, begin - image_begin, end - image_begin);
-    // eden-kledd: the game fills the swapped pages a moment after the remap, after this upload
-    // may already have read them, and those writes can slip past the watch (black textures at
-    // doors until the background refresh comes round). Re-read these groups again shortly.
-    if (Settings::values.kledd_delta_refresh.GetValue() && watch.group_bytes > 0 &&
-        kledd_followups.size() < 1024) {
-        const u32 g_begin = static_cast<u32>((begin - image_begin) / watch.group_bytes);
-        const u32 g_end = (std::min)(
-            static_cast<u32>((end - image_begin + watch.group_bytes - 1) / watch.group_bytes),
-            watch.num_groups);
-        const auto now = std::chrono::steady_clock::now();
-        for (const auto delay : {std::chrono::milliseconds(250), std::chrono::milliseconds(1000)}) {
-            kledd_followups.push_back({image_id, g_begin, g_end, now + delay});
-        }
-    }
-    // The page table entry is still being written when this is called, so the new mapping is
-    // read later, by KleddRebuildViews. Pages of one map call arrive in order: merge them.
-    auto& ranges = watch.remapped;
-    if (!ranges.empty() && begin <= ranges.back().second && end >= ranges.back().first) {
-        ranges.back().first = (std::min)(ranges.back().first, static_cast<GPUVAddr>(begin));
-        ranges.back().second = (std::max)(ranges.back().second, static_cast<GPUVAddr>(end));
-    } else {
-        ranges.emplace_back(static_cast<GPUVAddr>(begin), static_cast<GPUVAddr>(end));
-    }
-}
-
-template <class P>
-void TextureCache<P>::KleddRebuildViews(ImageId image_id, const ImageBase& image,
-                                        KleddWatch& watch) {
-    if (watch.remapped.empty()) {
-        return;
-    }
-    const auto ranges = std::move(watch.remapped);
-    watch.remapped.clear();
-    if (False(image.flags & ImageFlagBits::Sparse)) {
-        // One contiguous CPU range that never changes
-        return;
-    }
-    const auto it = sparse_views.find(image_id);
-    if (it == sparse_views.end()) {
-        return;
-    }
-    auto& maps = it->second;
-    const auto add_map = [&](GPUVAddr gpu_addr, DAddr cpu_addr, size_t size) {
-        const ImageMapId map_id = slot_map_views.insert(gpu_addr, cpu_addr, size, image_id);
-        ForEachCPUPage(cpu_addr, size,
-                       [this, map_id](u64 page) { page_table[page].push_back(map_id); });
-        maps.push_back(map_id);
-        watch.views_rebuilt++;
-    };
-    for (const auto& [range_begin, range_end] : ranges) {
-        // Views reaching past the range on either side keep their mapping there
-        boost::container::small_vector<std::tuple<GPUVAddr, DAddr, size_t>, 8> kept;
-        size_t keep_count = 0;
-        for (size_t i = 0; i < maps.size(); ++i) {
-            const ImageMapId map_id = maps[i];
-            const ImageMapView& map = slot_map_views[map_id];
-            const GPUVAddr map_begin = map.gpu_addr;
-            const GPUVAddr map_end = map.gpu_addr + map.size;
-            if (map_end <= range_begin || map_begin >= range_end) {
-                maps[keep_count++] = map_id;
-                continue;
-            }
-            if (map_begin < range_begin) {
-                kept.emplace_back(map_begin, map.cpu_addr,
-                                  static_cast<size_t>(range_begin - map_begin));
-            }
-            if (map_end > range_end) {
-                kept.emplace_back(range_end, map.cpu_addr + (range_end - map_begin),
-                                  static_cast<size_t>(map_end - range_end));
-            }
-            ForEachCPUPage(map.cpu_addr, map.size, [this, map_id](u64 page) {
-                const auto page_it = page_table.find(page);
-                if (page_it == page_table.end()) {
-                    return;
-                }
-                std::vector<ImageMapId>& map_ids = page_it->second;
-                const auto vector_it = std::ranges::find(map_ids, map_id);
-                if (vector_it != map_ids.end()) {
-                    map_ids.erase(vector_it);
-                }
-            });
-            slot_map_views.erase(map_id);
-        }
-        maps.erase(maps.begin() + keep_count, maps.end());
-        for (const auto& [gpu_addr, cpu_addr, size] : kept) {
-            add_map(gpu_addr, cpu_addr, size);
-        }
-        const auto segments =
-            gpu_memory->GetSubmappedRange(range_begin, static_cast<size_t>(range_end - range_begin));
-        for (const auto& [gpu_addr, size] : segments) {
-            const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
-            if (!cpu_addr) {
-                continue;
-            }
-            add_map(gpu_addr, *cpu_addr, size);
-        }
-    }
-}
-
-template <class P>
-void TextureCache<P>::KleddMarkWritten(ImageId image_id, const ImageBase& image,
-                                       KleddWatch& watch, DAddr cpu_addr, size_t size) {
-    // The protection fault reports the access; round it out to whole pages, because a page that
-    // straddles two groups can carry bytes of both.
-    constexpr u64 page = Core::Memory::YUZU_PAGESIZE;
-    const auto mark = [&](u64 offset_begin, u64 offset_end) {
-        KleddMarkGroups(image_id, image, watch, offset_begin, offset_end);
-    };
-    if (False(image.flags & ImageFlagBits::Sparse)) {
-        const u64 image_begin = image.cpu_addr;
-        const u64 image_end = image_begin + image.guest_size_bytes;
-        const u64 begin = (std::max)(Common::AlignDown(cpu_addr, page), image_begin);
-        const u64 end = (std::min)(Common::AlignUp(cpu_addr + size, page), image_end);
-        if (begin < end) {
-            mark(begin - image_begin, end - image_begin);
-        }
-        return;
-    }
-    const auto it = sparse_views.find(image_id);
-    if (it == sparse_views.end()) {
-        return;
-    }
-    for (const auto map_view_id : it->second) {
-        const ImageMapView& map = slot_map_views[map_view_id];
-        if (!map.Overlaps(cpu_addr, size)) {
-            continue;
-        }
-        const u64 begin = (std::max)(Common::AlignDown(cpu_addr, page), static_cast<u64>(map.cpu_addr));
-        const u64 end = (std::min)(Common::AlignUp(cpu_addr + size, page),
-                                   static_cast<u64>(map.cpu_addr + map.size));
-        if (begin >= end) {
-            continue;
-        }
-        const u64 offset_begin = map.gpu_addr + (begin - map.cpu_addr) - image.gpu_addr;
-        mark(offset_begin, offset_begin + (end - begin));
-    }
-}
-
-template <class P>
-bool TextureCache<P>::KleddTryDeltaUpload(Image& image, ImageId image_id) {
-    // eden-kledd: Metroid Prime 4 streams texture pages from the CPU into a few 170-955 MiB
-    // single-level 3D textures, and in some places writes to them every frame. Every write made
-    // the cache re-upload the whole image. Instead keep the image protected after an upload,
-    // let a write unprotect and mark only its z group, and upload just the marked groups.
-    constexpr u64 min_bytes = 64_MiB;
-
-    const auto& info = image.info;
-    const u64 guest_bytes = image.guest_size_bytes;
-    KleddWatch* watch = KleddFindWatch(image_id);
-    if (!watch) {
-        // eden-kledd v2 golden: delta upload locked off (black textures after doors in every
-        // delta-on test, docs/logs/delta-upload.md). No pool is ever watched, so the background
-        // refresh, after-door re-reads and GPU handoff never run either. Settings ignored, hidden.
-        return false;
-        if (guest_bytes < min_bytes) {
-            return false;
-        }
-        const char* decline = nullptr;
-        u64 group_bytes = 0;
-        if (info.type != ImageType::e3D || info.resources.levels != 1 ||
-            info.resources.layers != 1 || info.num_samples != 1) {
-            decline = "not a single-level 3D image";
-        } else if (True(image.flags & ImageFlagBits::AcceleratedUpload) &&
-                   (IsPixelFormatASTC(info.format) || False(image.flags & ImageFlagBits::Sparse))) {
-            // The sparse upload path (async unswizzle) marks every image it handles as
-            // AcceleratedUpload and never clears it. That only says how the full upload went,
-            // so a sparse non-ASTC image can still take delta uploads. Real accelerated uploads
-            // (GPU ASTC decode) stay declined: their host data is not a plain unswizzle.
-            decline = "accelerated upload";
-        } else if (True(image.flags & ImageFlagBits::Converted)) {
-            decline = "converted format";
-        } else if (True(image.flags & ImageFlagBits::Rescaled)) {
-            decline = "rescaled";
-        } else if (False(image.flags & ImageFlagBits::Tracked)) {
-            decline = "image not tracked";
-        } else if (True(image.flags & ImageFlagBits::Sparse) &&
-                   !sparse_views.contains(image_id)) {
-            decline = "sparse image without map views";
-        } else if ((group_bytes = ImageSliceGroupBytes(info, guest_bytes)) == 0) {
-            decline = "unsupported block layout";
-        }
-        if (decline) {
-            const auto now = std::chrono::steady_clock::now();
-            if (kledd_decline_log.time_since_epoch().count() == 0 ||
-                now - kledd_decline_log >= std::chrono::seconds{5}) {
-                kledd_decline_log = now;
-                LOG_WARNING(HW_GPU,
-                            "[Kledd] delta upload declined ({}) for image {:#x} {}x{}x{} type {} "
-                            "levels {} layers {} fmt {} flags {:#x} block {}/{}/{} {} MiB",
-                            decline, image.gpu_addr, info.size.width, info.size.height,
-                            info.size.depth, static_cast<u32>(info.type), info.resources.levels,
-                            info.resources.layers, static_cast<u32>(info.format),
-                            static_cast<u32>(image.flags), info.block.width, info.block.height,
-                            info.block.depth, guest_bytes >> 20);
-            }
-            return false;
-        }
-        const u32 group_slices = ImageSliceGroupSlices(info);
-        const u32 num_groups = Common::DivCeil(info.size.depth, group_slices);
-        if (group_bytes * num_groups > guest_bytes) {
-            return false;
-        }
-        // The image is fully tracked right now (RefreshContents made sure of it), so every group
-        // starts out protected and the page counts match the whole-image count already taken.
-        watch = &kledd_watches[image_id];
-        watch->group_bytes = group_bytes;
-        watch->group_slices = group_slices;
-        watch->num_groups = num_groups;
-        watch->tracked.assign(num_groups, 1);
-        watch->dirty.assign(num_groups, 0);
-        watch->complete = false;
-        LOG_INFO(HW_GPU,
-                 "[Kledd] watching image {:#x} {}x{}x{} fmt {} {} MiB: {} z groups of {} slices "
-                 "({} MiB each){}{}",
-                 image.gpu_addr, info.size.width, info.size.height, info.size.depth,
-                 static_cast<u32>(info.format), guest_bytes >> 20, num_groups, group_slices,
-                 group_bytes >> 20, True(image.flags & ImageFlagBits::Sparse) ? ", sparse" : "",
-                 True(image.flags & ImageFlagBits::AcceleratedUpload)
-                     ? ", was declined as accelerated upload before (delta test build)"
-                     : "");
-    }
-
-    if (!watch->complete || True(image.flags & ImageFlagBits::GpuModified)) {
-        // Full upload through the regular path; from then on the watch is valid. Protect any
-        // unprotected group first so writes during and after the upload are seen.
-        KleddTrackGroups(image_id, image, *watch, true);
-        std::fill(watch->dirty.begin(), watch->dirty.end(), 0);
-        watch->complete = true;
-        return false;
-    }
-
-    std::vector<u32> changed;
-    for (u32 group = 0; group < watch->num_groups; ++group) {
-        if (watch->dirty[group] != 0) {
-            changed.push_back(group);
-        }
-    }
-    // Protect the written groups again before reading them: a write that lands after this
-    // point faults and marks its group dirty for the next upload.
-    KleddTrackGroups(image_id, image, *watch, true);
-    std::fill(watch->dirty.begin(), watch->dirty.end(), 0);
-    if (changed.empty()) {
-        return true;
-    }
-
-    // eden-kledd: a big delta (many groups at once, e.g. after a remap) unswizzled here would
-    // stall the GPU thread for hundreds of ms. Sparse images can hand it to the async GPU
-    // unswizzle instead, limited to the written groups, and it is spread over frames.
-    // 16 MiB: the logs show smaller deltas at 0-2 ms on this thread, cheaper than a task
-    constexpr u64 async_delta_min_bytes = 16_MiB;
-    const u64 changed_bytes = static_cast<u64>(changed.size()) * watch->group_bytes;
-    // eden-kledd test: "[Kledd] Delta: GPU handoff" off keeps big deltas on the on-the-spot path
-    // (as in CPU unswizzle mode) while full uploads still use the GPU unswizzle.
-    if (Settings::values.kledd_delta_async.GetValue() &&
-        async_unswizzle_mode == Settings::AsyncUnswizzleMode::Gpu &&
-        True(image.flags & ImageFlagBits::Sparse) && changed_bytes >= async_delta_min_bytes) {
-        if (unswizzle_queue.size() >= MAX_ASYNC_UNSWIZZLE_TASKS) {
-            // eden-kledd: queue full. Don't throw out another texture's job for a delta (that
-            // job's texture then waits black, or a cancelled pool needs a full re-upload).
-            // Put the groups back as written and try again on a later use; the image keeps its
-            // previous contents meanwhile, which is a short stale patch at worst, never black.
-            for (const u32 group : changed) {
-                watch->dirty[group] = 1;
-            }
-            image.flags |= ImageFlagBits::CpuModified;
-            return true;
-        }
-        PendingUnswizzle task{};
-        task.info = image.info;
-        task.image_id = image_id;
-        task.is_cpu = false;
-        task.already_uploaded = true;
-        task.delta_mask.assign(info.size.depth, 0u);
-        for (const u32 group : changed) {
-            const u32 z_start = group * watch->group_slices;
-            const u32 z_end = (std::min)(z_start + watch->group_slices, info.size.depth);
-            for (u32 z = z_start; z < z_end; ++z) {
-                task.delta_mask[z] = 1u;
-            }
-        }
-        image.flags |= ImageFlagBits::IsDecoding;
-        unswizzle_queue.push_back(std::move(task));
-        LOG_INFO(HW_GPU,
-                 "[Kledd] async delta image {:#x} {}x{}x{} fmt {}: {} of {} z groups queued for "
-                 "GPU unswizzle ({} of {} MiB, {} remap events, {} views rebuilt)",
-                 image.gpu_addr, info.size.width, info.size.height, info.size.depth,
-                 static_cast<u32>(info.format), changed.size(), watch->num_groups,
-                 changed_bytes >> 20, guest_bytes >> 20, watch->dirty_by_remap,
-                 watch->views_rebuilt);
-        watch->dirty_by_remap = 0;
-        watch->views_rebuilt = 0;
-        return true;
-    }
-
-    const auto upload_start = std::chrono::steady_clock::now();
-    const u64 host_group_bytes = ImageSliceGroupHostBytes(info);
-    auto staging = runtime.UploadStagingBuffer(host_group_bytes * changed.size());
-    boost::container::small_vector<BufferImageCopy, 16> copies;
-    size_t host_offset = 0;
-    for (const u32 group : changed) {
-        const u32 z_start = group * watch->group_slices;
-        const u32 z_count = (std::min)(watch->group_slices, info.size.depth - z_start);
-        Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> guest(
-            *gpu_memory, image.gpu_addr + group * watch->group_bytes, watch->group_bytes,
-            &swizzle_data_buffer);
-        const std::span<const u8> input(guest.data(), watch->group_bytes);
-        copies.push_back(UnswizzleImageSliceGroup(
-            info, input, staging.mapped_span.subspan(host_offset, host_group_bytes), z_start,
-            z_count, host_offset));
-        host_offset += host_group_bytes;
-    }
-    image.UploadMemory(staging, copies);
-    runtime.InsertUploadMemoryBarrier();
-    const auto upload_end = std::chrono::steady_clock::now();
-
-    LOG_INFO(HW_GPU,
-             "[Kledd] delta upload image {:#x} {}x{}x{} fmt {}: {} of {} z groups written ({} of "
-             "{} MiB, {} remap events, {} views rebuilt), {} ms",
-             image.gpu_addr, info.size.width, info.size.height, info.size.depth,
-             static_cast<u32>(info.format), changed.size(), watch->num_groups,
-             (changed.size() * watch->group_bytes) >> 20, guest_bytes >> 20, watch->dirty_by_remap,
-             watch->views_rebuilt,
-             std::chrono::duration_cast<std::chrono::milliseconds>(upload_end - upload_start)
-                 .count());
-    watch->dirty_by_remap = 0;
-    watch->views_rebuilt = 0;
-    return true;
-}
-
-template <class P>
-void TextureCache<P>::KleddNoteBigUpload(const Image& image) {
-    // Diagnostic: every upload of an image of 32 MiB or more is counted per image, and a summary
-    // naming the images (size, levels, layers, type, format) is logged at most every 2 seconds.
-    const u64 bytes = MapSizeBytes(image);
-    if (bytes < 32_MiB) {
-        return;
-    }
-    auto& entry = kledd_big_uploads[image.gpu_addr];
-    entry.count++;
-    entry.bytes = bytes;
-    entry.info = image.info;
-
-    const auto now = std::chrono::steady_clock::now();
-    if (kledd_big_upload_log.time_since_epoch().count() != 0 &&
-        now - kledd_big_upload_log < std::chrono::seconds{2}) {
-        return;
-    }
-    kledd_big_upload_log = now;
-    std::string summary;
-    for (auto& [addr, upload] : kledd_big_uploads) {
-        if (upload.count == 0) {
-            continue;
-        }
-        summary += fmt::format(" {}x image {:#x} {}x{}x{} levels {} layers {} type {} fmt {} {} MiB;",
-                               upload.count, addr, upload.info.size.width,
-                               upload.info.size.height, upload.info.size.depth,
-                               upload.info.resources.levels, upload.info.resources.layers,
-                               static_cast<u32>(upload.info.type),
-                               static_cast<u32>(upload.info.format), upload.bytes >> 20);
-        upload.count = 0;
-    }
-    LOG_WARNING(HW_GPU, "[Kledd] big texture uploads in the last 2 s:{}", summary);
-}
-
-template <class P>
 template <typename StagingBuffer>
 void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) {
+    NoteWriteRecorded(image, "upload");
     const std::span<u8> mapped_span = staging.mapped_span;
+    VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::ImageUploads);
+    VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::ImageUploadBytes, mapped_span.size());
+    if (VideoCore::FrameDiag::Enabled() && mapped_span.size() >= 2_MiB) {
+        // What asked for the upload: the GPU write about to happen (render target, blit, copy,
+        // DMA) or a read (none), and whether this is the image's first use.
+        static constexpr std::array<const char*, 6> sources{
+            "read", "render target", "blit", "buffer copy", "DMA", "shader store"};
+        const size_t source = static_cast<size_t>(write_source);
+        LOG_INFO(HW_GPU,
+                 "Large image upload: {} KiB (guest {} KiB) at 0x{:x}: {} {}x{}x{} type {} levels {} "
+                 "layers {} flags 0x{:x} | for {}{}{}",
+                 mapped_span.size() / 1024, image.guest_size_bytes / 1024, image.gpu_addr,
+                 image.info.format, image.info.size.width, image.info.size.height,
+                 image.info.size.depth, static_cast<u32>(image.info.type),
+                 image.info.resources.levels, image.info.resources.layers,
+                 static_cast<u32>(image.flags), source < sources.size() ? sources[source] : "?",
+                 write_source == WriteSource::RenderTarget && preparing_clear ? " (partial clear)"
+                                                                              : "",
+                 image.used_by_commands ? "" : ", first use");
+    }
     const GPUVAddr gpu_addr = image.gpu_addr;
 
     if (True(image.flags & ImageFlagBits::AcceleratedUpload)) {
@@ -2551,14 +3856,67 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
                               VideoCommon::CacheType::NoTextureCache);
         if (IsPixelFormatASTC(image.info.format)) {
             ReportAstcGarbage(image, mapped_span);
+            if (!BcnExportDir().empty()) {
+                // From guest memory, not the staging copy: reading back write-combined staging
+                // memory is very slow (tens of ms for a few MiB).
+                bcn_lookup_buffer.resize_destructive(image.guest_size_bytes);
+                gpu_memory->ReadBlockUnsafe(gpu_addr, bcn_lookup_buffer.data(),
+                                            image.guest_size_bytes);
+                MaybeExportAstc(image, std::span<const u8>(bcn_lookup_buffer.data(),
+                                                           image.guest_size_bytes));
+            }
         }
         const auto uploads = FullUploadSwizzles(image.info);
-        runtime.AccelerateImageUpload(image, staging, uploads, 0, 0, 0, {}, false);
+        runtime.AccelerateImageUpload(image, staging, uploads, 0, 0);
         return;
     }
 
+    if constexpr (requires { image.UploadSwizzledFromBuffer(staging.buffer, staging.offset); }) {
+        if (image.unswizzle_on_gpu) {
+            VideoCore::FrameDiag::ScopedTimer read_timer{VideoCore::FrameDiag::Counter::UploadReadUs};
+            gpu_memory->ReadBlockUnsafe(gpu_addr, mapped_span.data(), image.guest_size_bytes);
+            if (image.UploadSwizzledFromBuffer(staging.buffer, staging.offset)) {
+                return;
+            }
+            // Not taken after all (staging offset): unswizzled on the CPU below (the staging
+            // buffer, guest-sized, holds the unswizzled data too).
+        }
+    }
+    if (VideoCore::FrameDiag::Enabled() && image.guest_size_bytes >= (4u << 20)) {
+        // Diagnostics: large uploads unswizzled on the CPU, once per shape, with why the GPU
+        // unswizzle (UseGpuUnswizzle) didn't take them.
+        static std::set<std::tuple<u32, u32, u32, u32, s32, s32, u32>> seen;
+        const ImageInfo& info = image.info;
+        if (seen.emplace(static_cast<u32>(info.format), info.size.width, info.size.height,
+                         info.size.depth, info.resources.levels, info.resources.layers,
+                         static_cast<u32>(info.type))
+                .second) {
+            std::string why;
+            const auto add = [&why](std::string_view reason) {
+                why += why.empty() ? "" : ", ";
+                why += reason;
+            };
+            if (info.type != ImageType::e2D) add("not 2D");
+            if (info.num_samples != 1) add("multisampled");
+            if (VideoCore::Surface::DefaultBlockWidth(info.format) != 1 ||
+                VideoCore::Surface::DefaultBlockHeight(info.format) != 1) add("block-compressed format");
+            if (VideoCore::Surface::GetFormatType(info.format) != VideoCore::Surface::SurfaceType::ColorTexture) add("not a color format");
+            if (True(image.flags & ImageFlagBits::Converted)) add("converted");
+            if (True(image.flags & ImageFlagBits::Rescaled)) add("rescaled");
+            if (True(image.flags & ImageFlagBits::AcceleratedUpload)) add("accelerated upload");
+            if (True(image.flags & ImageFlagBits::Sparse)) add("sparse");
+            if (image.guest_size_bytes < GPU_UNSWIZZLE_2D_MIN_BYTES) add("below the size minimum");
+            if (why.empty()) add(image.unswizzle_on_gpu ? "GPU pass declined (staging offset)" : "row stride or depth (IsSupported)");
+            LOG_INFO(HW_GPU,
+                     "CPU unswizzle: {}x{}x{} {} type {} ({} levels, {} layers, {} KiB): {}",
+                     info.size.width, info.size.height, info.size.depth, info.format,
+                     static_cast<u32>(info.type), info.resources.levels, info.resources.layers,
+                     image.guest_size_bytes / 1024, why);
+        }
+    }
     Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::UnsafeRead> swizzle_data(
         *gpu_memory, gpu_addr, image.guest_size_bytes, &swizzle_data_buffer);
+    VideoCore::FrameDiag::ScopedTimer unswizzle_timer{VideoCore::FrameDiag::Counter::UnswizzleUs};
     if (True(image.flags & ImageFlagBits::Converted)) {
         unswizzle_data_buffer.resize_destructive(image.unswizzled_size_bytes);
         auto copies = UnswizzleImage(*gpu_memory, gpu_addr, image.info, swizzle_data, unswizzle_data_buffer);
@@ -2579,7 +3937,62 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& config) {
     }
     const u32 layer_offset = config.BaseLayer() * info.layer_stride;
     const GPUVAddr image_gpu_addr = config.Address() - layer_offset;
+    // Surface model, stage 2: a single 2D texture of a surface that has a larger image is read as
+    // that image's top-left part (texel (x, y) is the same texel in every size), instead of an
+    // image of its own that copies from it. Bindings that can't take such views get the
+    // texture's own image (ExactImageView).
+    if constexpr (requires { runtime.surface_logical; }) {
+        if (runtime.surface_logical && layer_offset == 0) {
+            if (const ImageId group_id = FindSurfaceTextureImage(info, image_gpu_addr)) {
+                ImageViewInfo view_info(config, 0);
+                if (VideoCore::FrameDiag::Enabled() &&
+                    !(IsSurfaceViewType(view_info.type) && view_info.range.base.level == 0 &&
+                      view_info.range.extent.levels == 1)) {
+                    static std::set<std::tuple<u32, u32, u32, u32, u32>> seen;
+                    const std::tuple key{info.size.width, info.size.height,
+                                         static_cast<u32>(view_info.type),
+                                         static_cast<u32>(view_info.range.base.level),
+                                         static_cast<u32>(view_info.range.extent.levels)};
+                    if (seen.size() < 128 && seen.insert(key).second) {
+                        LOG_INFO(HW_GPU,
+                                 "Surface model: texture {} {}x{} not read as part of a larger "
+                                 "image: view type {} levels {}+{} layers {}+{}",
+                                 static_cast<u32>(info.format), info.size.width,
+                                 info.size.height, static_cast<u32>(view_info.type),
+                                 view_info.range.base.level, view_info.range.extent.levels,
+                                 view_info.range.base.layer, view_info.range.extent.layers);
+                    }
+                }
+                if (IsSurfaceViewType(view_info.type) && view_info.range.base.level == 0 &&
+                    view_info.range.extent.levels == 1) {
+                    view_info.logical_size = info.size.width | (info.size.height << 16);
+                    const ImageViewId view_id = FindOrEmplaceImageView(group_id, view_info);
+                    ImageViewBase& view = slot_image_views[view_id];
+                    if (!view.logical_source) {
+                        ImageViewInfo own_view = view_info;
+                        own_view.logical_size = 0;
+                        view.logical_source =
+                            std::make_shared<const std::pair<ImageInfo, ImageViewInfo>>(info,
+                                                                                         own_view);
+                    }
+                    view.flags |= ImageViewFlagBits::Strong | ImageViewFlagBits::SurfaceOwn;
+                    slot_images[group_id].flags |= ImageFlagBits::Strong;
+                    return view_id;
+                }
+            }
+        }
+    }
+    if constexpr (requires { runtime.surface_logical; }) {
+        if (runtime.surface_logical && VideoCore::FrameDiag::Enabled() && layer_offset == 0 &&
+            info.type == ImageType::e2D && info.size.width >= 256 && info.size.height >= 256) {
+            LogSurfaceTextureDecline(info, image_gpu_addr);
+        }
+    }
+    creating_view_levels_first = config.res_min_mip_level;
+    creating_view_levels_end = config.res_max_mip_level + 1;
     const ImageId image_id = FindOrInsertImage(info, image_gpu_addr);
+    creating_view_levels_first = 0;
+    creating_view_levels_end = ~0U;
     if (!image_id) {
         return NULL_IMAGE_VIEW_ID;
     }
@@ -2587,10 +4000,27 @@ ImageViewId TextureCache<P>::CreateImageView(const TICEntry& config) {
     const SubresourceBase base = image.TryFindBase(config.Address()).value();
     ASSERT(base.level == 0);
     const ImageViewInfo view_info(config, base.layer);
+    image.header_levels_first =
+        (std::min)(image.header_levels_first, static_cast<u8>(view_info.range.base.level));
+    image.header_levels_end = (std::max)(
+        image.header_levels_end,
+        static_cast<u8>(view_info.range.base.level + view_info.range.extent.levels));
+    // Before any draw uses the view: the levels it samples must be the guest's.
+    VerifyBcnLevels(slot_images[image_id], view_info.range.base.level,
+                    view_info.range.base.level + view_info.range.extent.levels);
     const ImageViewId image_view_id = FindOrEmplaceImageView(image_id, view_info);
     ImageViewBase& image_view = slot_image_views[image_view_id];
     image_view.flags |= ImageViewFlagBits::Strong;
     image.flags |= ImageFlagBits::Strong;
+    if constexpr (requires { runtime.surface_logical; }) {
+        // Only views the logical path could take (else they'd be dropped and made again).
+        if (runtime.surface_logical && layer_offset == 0 && IsSurfaceShape(image.info) &&
+            image.info.num_samples == 1 && image.gpu_addr == image_gpu_addr &&
+            IsSurfaceViewType(view_info.type) && view_info.range.base.level == 0 &&
+            view_info.range.extent.levels == 1) {
+            image_view.flags |= ImageViewFlagBits::SurfaceOwn;
+        }
+    }
     return image_view_id;
 }
 
@@ -2645,7 +4075,6 @@ ImageId TextureCache<P>::FindImage(const ImageInfo& info, GPUVAddr gpu_addr,
         return false;
     };
     ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), lambda);
-    kledd_last_dma.candidates = static_cast<u32>(image_ids.size());
     if (image_ids.size() <= 1) [[likely]] {
         return image_id;
     }
@@ -2704,7 +4133,15 @@ void TextureCache<P>::InvalidateScale(Image& image) {
     }
     RemoveImageViewReferences(image_view_ids);
     RemoveFramebuffers(image_view_ids);
+    // Texture headers that resolved to its views are resolved again before a draw reads them
+    // (the GPU texture table must not keep the views' slots).
+    ImageNeedsCheck(image);
     for (const ImageViewId image_view_id : image_view_ids) {
+        if constexpr (requires { runtime.gpu_table; }) {
+            if (runtime.gpu_table) {
+                runtime.TableReleaseView(image_view_id);
+            }
+        }
         sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
         slot_image_views.erase(image_view_id);
     }
@@ -2716,6 +4153,7 @@ void TextureCache<P>::InvalidateScale(Image& image) {
         channel_info.graphics_image_table.Invalidate();
         channel_info.compute_image_table.Invalidate();
     }
+    table_diag.table_invalidations += table_diag.enabled;
     has_deleted_images = true;
 }
 
@@ -2769,67 +4207,12 @@ void TextureCache<P>::QueueAsyncUnswizzle(Image& image, ImageId image_id) {
         return;
     }
 
-    if (unswizzle_queue.size() >= MAX_ASYNC_UNSWIZZLE_TASKS) {
-        EvictOldestUnswizzleTask();
-    }
-
     image.flags |= ImageFlagBits::IsDecoding;
-    image.flags |= ImageFlagBits::AcceleratedUpload;
 
     unswizzle_queue.push_back({
-        .info = image.info,
         .image_id = image_id,
-        .is_cpu = async_unswizzle_mode == Settings::AsyncUnswizzleMode::Cpu,
+        .info = image.info
     });
-}
-
-template <class P>
-void TextureCache<P>::EvictOldestUnswizzleTask() {
-    if (unswizzle_queue.empty()) {
-        return;
-    }
-    // eden-kledd: never evict a delta task if anything else can go. Cancelling one makes the next
-    // upload of that streamed pool a full one (hundreds of MiB), during which its textures show
-    // black, and that full upload fills the queue again, so one eviction set off the next (black
-    // Samus / boss with delta on). Evict the oldest normal task instead; only a queue made of
-    // nothing but delta tasks gives one up.
-    auto victim = std::ranges::find_if(unswizzle_queue, [](const PendingUnswizzle& task) {
-        return task.delta_mask.empty();
-    });
-    if (victim == unswizzle_queue.end()) {
-        victim = unswizzle_queue.begin();
-    }
-    const ImageId task_image_id = victim->image_id;
-    Image& image = slot_images[task_image_id];
-    CancelPendingUnswizzle(task_image_id);
-    image.flags &= ~ImageFlagBits::IsDecoding;
-
-    if (False(image.flags & ImageFlagBits::CpuModified)) {
-        image.flags |= ImageFlagBits::CpuModified;
-        if (True(image.flags & ImageFlagBits::Tracked)) {
-            UntrackImage(image, task_image_id);
-        }
-    }
-}
-
-template <class P>
-void TextureCache<P>::ProcessSparseTexture(Image& image, ImageId image_id) {
-    if (True(image.flags & ImageFlagBits::IsDecoding)) {
-        return;
-    }
-
-    image.flags |= ImageFlagBits::IsDecoding;
-    image.flags |= ImageFlagBits::AcceleratedUpload;
-
-    PendingUnswizzle local_task{
-        .info = image.info,
-        .image_id = image_id,
-        .is_cpu = false,
-    };
-
-    while (True(image.flags & ImageFlagBits::IsDecoding)) {
-        TickAsyncUnswizzleGpu(local_task, image);
-    }
 }
 
 template <class P>
@@ -2863,715 +4246,82 @@ void TextureCache<P>::TickAsyncUnswizzle() {
         return;
     }
 
-    const auto frame_deadline = Common::SteadyClock::Now() + async_unswizzle_frame_budget;
-
-    do {
-        PendingUnswizzle& task = unswizzle_queue.front();
-        const ImageId task_image_id = task.image_id;
-        Image& image = slot_images[task.image_id];
-
-        if (task.is_cpu) {
-            TickAsyncUnswizzleCpu(task, image);
-        } else {
-            TickAsyncUnswizzleGpu(task, image);
-        }
-
-        if (!unswizzle_queue.empty() && unswizzle_queue.front().image_id == task_image_id) {
-            std::rotate(unswizzle_queue.begin(), unswizzle_queue.begin() + 1,
-                        unswizzle_queue.end());
-        }
-    } while (!unswizzle_queue.empty() &&
-             Common::SteadyClock::Now() < frame_deadline);
-}
-
-template <class P>
-void TextureCache<P>::InitSparseUnswizzleTracking(PendingUnswizzle& task, Image& image) {
-    const u32 total_slices_init = image.info.size.depth;
-
-    task.is_sparse = True(image.flags & ImageFlagBits::Sparse);
-    task.active_z_start = 0;
-    task.active_z_end = total_slices_init;
-    if (!task.is_sparse) {
+    if(current_unswizzle_frame > 0) {
+        current_unswizzle_frame--;
         return;
     }
 
-    const auto uploads = FullUploadSwizzles(task.info);
-    const auto sp = VideoCommon::Accelerated::MakeBlockLinearSwizzle3DParams(uploads[0], task.info);
-    task.swizzled_slice_size = sp.slice_size;
-    task.swizzle_block_depth = sp.block_depth;
+    PendingUnswizzle& task = unswizzle_queue.front();
+    Image& image = slot_images[task.image_id];
 
-    const auto segs = gpu_memory->GetSubmappedRange(image.gpu_addr, image.guest_size_bytes);
-    task.sparse_segments.assign(segs.begin(), segs.end());
-    task.segment_scan_cursor = 0;
-
-    task.slice_has_data.assign(image.info.size.depth, 0u);
-
-    if (image.info.size.depth > 1 && !image.slice_offsets.empty()) {
-        const u32 depth = static_cast<u32>(image.info.size.depth);
-        const u32 group_slices = 1u << task.swizzle_block_depth;
-        const u64 group_byte_size = task.swizzled_slice_size;
-
-        size_t seg_idx = 0;
-        for (u32 g_start = 0; g_start < depth; g_start += group_slices) {
-            const u32 g_end = (std::min)(g_start + group_slices, depth);
-            const u64 group_abs_start = image.slice_offsets[g_start];
-            const u64 group_abs_end =
-                (g_end < image.slice_offsets.size())
-                    ? static_cast<u64>(image.slice_offsets[g_end])
-                    : group_abs_start + group_byte_size;
-
-            while (seg_idx < task.sparse_segments.size()) {
-                const auto& [seg_gpu_addr, seg_size] = task.sparse_segments[seg_idx];
-                const u64 seg_start = seg_gpu_addr - image.gpu_addr;
-                const u64 seg_end = seg_start + seg_size;
-                if (seg_end <= group_abs_start) {
-                    ++seg_idx;
-                    continue;
-                }
-                break;
-            }
-
-            bool group_has_data = false;
-            for (size_t probe = seg_idx; probe < task.sparse_segments.size(); ++probe) {
-                const auto& [seg_gpu_addr, seg_size] = task.sparse_segments[probe];
-                const u64 seg_start = seg_gpu_addr - image.gpu_addr;
-                const u64 seg_end = seg_start + seg_size;
-                if (seg_start >= group_abs_end) break;
-                if (seg_end > group_abs_start && seg_start < group_abs_end) {
-                    group_has_data = true;
-                    break;
-                }
-            }
-
-            if (group_has_data) {
-                for (u32 z = g_start; z < g_end; ++z) {
-                    task.slice_has_data[z] = 1u;
-                }
-            }
-        }
-    } else {
-        std::fill(task.slice_has_data.begin(), task.slice_has_data.end(), 1u);
-    }
-
-    if (async_unswizzle_slices_per_batch == 0) {
-        u32 first_populated = total_slices_init;
-        u32 last_populated_excl = 0;
-        for (u32 z = 0; z < total_slices_init; ++z) {
-            if (task.slice_has_data[z]) {
-                first_populated = (std::min)(first_populated, z);
-                last_populated_excl = z + 1;
-            }
-        }
-        if (first_populated < last_populated_excl) {
-            const u32 group_slices_align = (std::max)(1u << task.swizzle_block_depth, 1u);
-            task.active_z_start = (first_populated / group_slices_align) * group_slices_align;
-            task.active_z_end = (std::min)(
-                Common::AlignUp(last_populated_excl, group_slices_align), total_slices_init);
-        } else {
-            task.active_z_start = 0;
-            task.active_z_end = 0;
-        }
-    }
-
-    // eden-kledd: a delta task only touches the z groups that were written
-    if (!task.delta_mask.empty()) {
-        u32 first = total_slices_init;
-        u32 last_excl = 0;
-        for (u32 z = 0; z < total_slices_init; ++z) {
-            const bool wanted = z < task.delta_mask.size() && task.delta_mask[z] != 0;
-            task.slice_has_data[z] = (task.slice_has_data[z] != 0 && wanted) ? 1u : 0u;
-            if (wanted) {
-                first = (std::min)(first, z);
-                last_excl = z + 1;
-            }
-        }
-        const u32 align = (std::max)(1u << task.swizzle_block_depth, 1u);
-        if (first < last_excl) {
-            task.active_z_start = (first / align) * align;
-            task.active_z_end =
-                (std::min)(Common::AlignUp(last_excl, align), total_slices_init);
-        } else {
-            task.active_z_start = 0;
-            task.active_z_end = 0;
-        }
-    }
-}
-
-template <class P>
-void TextureCache<P>::ReadSparseCoalesced(PendingUnswizzle& task, Image& image, u8* staging_base,
-                                           size_t staging_base_abs_offset, size_t read_start,
-                                           size_t read_end) {
-    // This needs tuning as its just a number I pulled from out of nowhere
-    const size_t max_gap_for_batch = 4096;
-
-    const auto& sparse_segments = task.sparse_segments;
-    size_t zero_cursor = read_start;
-    while (task.segment_scan_cursor < sparse_segments.size()) {
-        const auto& [seg_gpu_addr, seg_size] = sparse_segments[task.segment_scan_cursor];
-        const size_t seg_abs_start = static_cast<size_t>(seg_gpu_addr - image.gpu_addr);
-        const size_t seg_abs_end = seg_abs_start + seg_size;
-
-        if (seg_abs_end <= read_start) { ++task.segment_scan_cursor; continue; }
-        if (seg_abs_start >= read_end) { break; }
-
-        const size_t ol_abs_start = (std::max)(seg_abs_start, read_start);
-
-        size_t batch_abs_end = (std::min)(seg_abs_end, read_end);
-        size_t batch_cursor = task.segment_scan_cursor + 1;
-
-        while (batch_cursor < sparse_segments.size()) {
-            const auto& [next_seg_addr, next_seg_size] = sparse_segments[batch_cursor];
-            const size_t next_seg_abs_start = static_cast<size_t>(next_seg_addr - image.gpu_addr);
-            const size_t next_seg_abs_end = next_seg_abs_start + next_seg_size;
-
-            if (next_seg_abs_start >= read_end) break;
-            if (next_seg_abs_end <= read_start) { ++batch_cursor; continue; }
-
-            const size_t gap = next_seg_abs_start - batch_abs_end;
-            if (gap > max_gap_for_batch) break;
-
-            batch_abs_end = (std::min)(next_seg_abs_end, read_end);
-            ++batch_cursor;
-        }
-
-        const size_t batch_size = batch_abs_end - ol_abs_start;
-        const size_t buffer_ol_rel_start = ol_abs_start - staging_base_abs_offset;
-
-        if (ol_abs_start > zero_cursor) {
-            const size_t gap_rel_start = zero_cursor - staging_base_abs_offset;
-            const size_t gap_size = ol_abs_start - zero_cursor;
-            std::memset(staging_base + gap_rel_start, 0, gap_size);
-        }
-        zero_cursor = batch_abs_end;
-
-        gpu_memory->ReadBlockUnsafe(image.gpu_addr + ol_abs_start, staging_base + buffer_ol_rel_start,
-                                    batch_size);
-
-        if (seg_abs_end > read_end) break;
-        task.segment_scan_cursor = batch_cursor;
-    }
-    if (zero_cursor < read_end) {
-        const size_t gap_rel_start = zero_cursor - staging_base_abs_offset;
-        const size_t gap_size = read_end - zero_cursor;
-        std::memset(staging_base + gap_rel_start, 0, gap_size);
-    }
-}
-
-template <class P>
-void TextureCache<P>::TickAsyncUnswizzleGpu(PendingUnswizzle& task, Image& image) {
     if (!task.initialized) {
         task.total_size = MapSizeBytes(image);
-        task.bytes_per_block = BytesPerBlock(task.info.format);
+        task.staging_buffer = runtime.UploadStagingBuffer(task.total_size, true);
 
         const auto& info = image.info;
-        const u32 bytes_per_block = task.bytes_per_block;
+        const u32 bytes_per_block = BytesPerBlock(info.format);
         const u32 width_blocks = Common::DivCeil(info.size.width, 4u);
         const u32 height_blocks = Common::DivCeil(info.size.height, 4u);
-        task.bytes_per_slice = static_cast<size_t>(width_blocks * bytes_per_block) * height_blocks;
-        task.last_submitted_slice = 0;
 
-        InitSparseUnswizzleTracking(task, image);
-
-        size_t max_batch_size = task.total_size;
-        {
-            // eden-kledd: a delta task reads one z group at a time, so its staging buffer only
-            // needs one group. Sized for 128-slice batches, six delta tasks at once asked for
-            // ~260 MiB of staging (the 1.35 s freeze in the Nov 6 #109 log).
-            const u32 batch_slices = !task.delta_mask.empty()
-                ? (std::max)(1u << task.swizzle_block_depth, 1u)
-                : (async_unswizzle_slices_per_batch == 0)
-                ? (task.active_z_end - task.active_z_start)
-                : async_unswizzle_slices_per_batch;
-
-            size_t calculated_max = 0;
-            for (u32 z = task.active_z_start; z < task.active_z_end; z += (std::max)(batch_slices, 1u)) {
-                const u32 z_want_init = (std::min)(z + (std::max)(batch_slices, 1u), task.active_z_end);
-                const u32 z_count_init = z_want_init - z;
-
-                const size_t group_off = (z < image.slice_offsets.size())
-                    ? static_cast<size_t>(image.slice_offsets[z]) : 0;
-                const size_t group_end = (z + z_count_init < image.slice_offsets.size())
-                    ? static_cast<size_t>(image.slice_offsets[z + z_count_init]) : task.total_size;
-
-                calculated_max = (std::max)(calculated_max, group_end - group_off);
-            }
-            if (calculated_max > 0 && calculated_max < max_batch_size) {
-                max_batch_size = calculated_max;
-            }
-            if (task.active_z_start >= task.active_z_end) {
-                max_batch_size = (std::min)(max_batch_size, task.bytes_per_slice);
-            }
-
-            if (task.active_z_start > 0 && task.active_z_start < image.slice_offsets.size()) {
-                task.current_offset =
-                    static_cast<size_t>(image.slice_offsets[task.active_z_start]);
-                task.last_submitted_slice = task.active_z_start;
-            }
-            task.current_batch_start_byte = task.current_offset;
-        }
-
-        const size_t needed = (std::max)(max_batch_size, size_t{1});
-        task.staging_buffer = runtime.UploadStagingBuffer(needed, true);
-
-        const auto uploads_init = FullUploadSwizzles(task.info);
-        task.upload_swizzles.assign(uploads_init.begin(), uploads_init.end());
+        const u32 stride = width_blocks * bytes_per_block;
+        const u32 aligned_height = height_blocks;
+        task.bytes_per_slice = static_cast<size_t>(stride) * aligned_height;
+        task.last_submitted_offset = 0;
         task.initialized = true;
     }
 
-    const size_t active_end_byte = (task.active_z_end < image.slice_offsets.size())
-                                       ? static_cast<size_t>(image.slice_offsets[task.active_z_end]) : task.total_size;
+    // Read data
+    if (task.current_offset < task.total_size) {
+        const size_t remaining = task.total_size - task.current_offset;
 
-    const u32 total_slices = image.info.size.depth;
-    const u32 effective_end =
-        (task.is_sparse && (async_unswizzle_slices_per_batch == 0 || !task.delta_mask.empty()))
-            ? task.active_z_end
-            : total_slices;
+        size_t copy_amount = (std::min)(swizzle_chunk_size, remaining);
 
-    // eden-kledd: a delta task works one z group at a time and skips the clean groups without
-    // reading them. Before, it read every slice between the first and the last written group in
-    // 128-slice batches, which for groups far apart meant most of a 346 MiB pool per task, on
-    // the GPU thread (the 265-336 ms freezes in the Nov 6 log).
-    const u32 delta_group = (std::max)(1u << task.swizzle_block_depth, 1u);
-    if (!task.delta_mask.empty()) {
-        while (task.last_submitted_slice < effective_end) {
-            const u32 zs = task.last_submitted_slice;
-            const u32 ze = (std::min)(zs + delta_group, effective_end);
-            bool written = false;
-            for (u32 z = zs; z < ze && z < task.slice_has_data.size(); ++z) {
-                written = written || task.slice_has_data[z] != 0;
-            }
-            if (written) {
-                break;
-            }
-            const size_t skip_to = (ze < image.slice_offsets.size())
-                                       ? static_cast<size_t>(image.slice_offsets[ze])
-                                       : active_end_byte;
-            task.last_submitted_slice = ze;
-            task.current_offset = (std::max)(task.current_offset, skip_to);
-            task.current_batch_start_byte = skip_to;
-        }
-        if (task.last_submitted_slice >= effective_end) {
-            runtime.FreeDeferredStagingBuffer(task.staging_buffer);
-            runtime.ReleaseSparseUnswizzleBuffer(image);
-            image.flags &= ~ImageFlagBits::IsDecoding;
-            if (!unswizzle_queue.empty() && unswizzle_queue.front().image_id == task.image_id) {
-                unswizzle_queue.erase(unswizzle_queue.begin());
-            }
-            return;
-        }
-    }
-
-    const u32 batch =
-        !task.delta_mask.empty()
-            ? delta_group
-            : (async_unswizzle_slices_per_batch == 0 ? effective_end
-                                                     : async_unswizzle_slices_per_batch);
-
-    const u32 z_start = task.last_submitted_slice;
-    const u32 z_want = (std::min)(z_start + batch, effective_end);
-
-    const size_t current_group_end_byte = (z_want < image.slice_offsets.size())
-                                            ? static_cast<size_t>(image.slice_offsets[z_want])
-                                            : active_end_byte;
-
-    if (task.current_offset < active_end_byte) {
-        const size_t batch_capacity_end_byte = (std::min)(
-            task.current_batch_start_byte + task.staging_buffer.mapped_span.size(),
-            (std::min)(active_end_byte, current_group_end_byte)
-        );
-
-        if (task.current_offset < batch_capacity_end_byte) {
-            const size_t remaining = batch_capacity_end_byte - task.current_offset;
-            const size_t copy_amount = remaining;
-
-            u8* const staging_base = task.staging_buffer.mapped_span.data();
-
-            const size_t read_start = task.current_offset;
-            const size_t read_end   = read_start + copy_amount;
-
-            if (task.is_sparse) {
-                ReadSparseCoalesced(task, image, staging_base, task.current_batch_start_byte,
-                                    read_start, read_end);
-            } else {
-                gpu_memory->ReadBlockUnsafe(image.gpu_addr + read_start,
-                                            staging_base + (read_start - task.current_batch_start_byte),
-                                            copy_amount);
-            }
-            task.current_offset += copy_amount;
-        }
-    }
-
-    const bool is_final_batch = task.current_offset >= active_end_byte;
-
-    const std::span<const u8> sparse_hint =
-        task.is_sparse ? std::span<const u8>(task.slice_has_data)
-                       : std::span<const u8>{};
-
-    if (task.current_offset >= current_group_end_byte && z_want > z_start) {
-        const u32 z_count = z_want - z_start;
-        const u32 z_src   = z_start;
-        const u32 z_image = z_src; // + 0 for full tasks
-        const bool image_already_uploaded = task.already_uploaded;
-
-        runtime.AccelerateImageUpload(image, task.staging_buffer,
-                                      task.upload_swizzles,
-                                      z_src, z_image, z_count,
-                                      sparse_hint,
-                                      image_already_uploaded);
-        task.already_uploaded = true;
-
-        task.last_submitted_slice = z_want;
-        task.current_batch_start_byte = current_group_end_byte;
-    }
-
-    // Check if complete
-    const bool all_submitted = task.last_submitted_slice >= effective_end ||
-                               (is_final_batch && task.last_submitted_slice >= task.active_z_end);
-
-    if (is_final_batch && all_submitted) {
-        runtime.FreeDeferredStagingBuffer(task.staging_buffer);
-        runtime.ReleaseSparseUnswizzleBuffer(image);
-        image.flags &= ~ImageFlagBits::IsDecoding;
-
-        if (!unswizzle_queue.empty() && unswizzle_queue.front().image_id == task.image_id) {
-            unswizzle_queue.erase(unswizzle_queue.begin());
-        }
-    }
-}
-
-template <class P>
-void TextureCache<P>::TickAsyncUnswizzleCpu(PendingUnswizzle& task, Image& image) {
-    if (!task.initialized) {
-        task.total_size = MapSizeBytes(image);
-
-        const auto uploads = FullUploadSwizzles(task.info);
-        task.cpu_num_tiles = uploads[0].num_tiles;
-        task.cpu_block = uploads[0].block;
-        task.cpu_stride_alignment = CalculateLevelStrideAlignment(task.info, 0);
-        task.bytes_per_block = BytesPerBlock(task.info.format);
-
-        size_t max_batch_size = task.total_size;
-
-        const auto& info = image.info;
-        const u32 bytes_per_block = task.bytes_per_block;
-        const u32 width_blocks = Common::DivCeil(info.size.width, 4u);
-        const u32 height_blocks = Common::DivCeil(info.size.height, 4u);
-        task.bytes_per_slice = static_cast<size_t>(width_blocks * bytes_per_block) * height_blocks;
-        task.last_submitted_slice = 0;
-
-        const u32 total_slices_init = info.size.depth;
-        const auto sp = VideoCommon::Accelerated::MakeBlockLinearSwizzle3DParams(
-            uploads[0], task.info);
-        task.swizzled_slice_size = sp.slice_size;
-        task.swizzle_block_depth = sp.block_depth;
-
-        InitSparseUnswizzleTracking(task, image);
-
-        const u32 batch_slices = (async_unswizzle_slices_per_batch == 0)
-            ? (task.active_z_end - task.active_z_start)
-            : async_unswizzle_slices_per_batch;
-
-        size_t calculated_max = 0;
-        const u32 group_slices = (std::min)(1u << task.swizzle_block_depth, total_slices_init);
-
-        // Complicated but I'd rather size the staging buffer to the slices we found rather than the whole texture
-        // Not every machine has 32GB of ram
-        for (u32 z = task.active_z_start; z < task.active_z_end; z += (std::max)(batch_slices, 1u)) {
-            const u32 z_want_init = (std::min)(z + (std::max)(batch_slices, 1u), task.active_z_end);
-            const u32 z_count_init = z_want_init - z;
-
-            const u32 z_group_start = (z / group_slices) * group_slices;
-            const u32 z_group_end = Common::AlignUp(z + z_count_init, group_slices);
-            const u32 z_group_count = (std::min)(z_group_end, total_slices_init) - z_group_start;
-
-            const size_t group_off = (z_group_start < image.slice_offsets.size())
-                ? static_cast<size_t>(image.slice_offsets[z_group_start]) : 0;
-            const size_t group_end = (z_group_start + z_group_count < image.slice_offsets.size())
-                ? static_cast<size_t>(image.slice_offsets[z_group_start + z_group_count]) : task.total_size;
-
-            calculated_max = (std::max)(calculated_max, group_end - group_off);
-        }
-        if (calculated_max > 0 && calculated_max < max_batch_size) {
-            max_batch_size = calculated_max;
-        }
-        if (task.active_z_start >= task.active_z_end) {
-            max_batch_size = (std::min)(max_batch_size, task.bytes_per_slice);
+        if (remaining > swizzle_chunk_size) {
+            copy_amount = (copy_amount / task.bytes_per_slice) * task.bytes_per_slice;
+            if (copy_amount == 0) copy_amount = task.bytes_per_slice;
         }
 
-        if (task.active_z_start > 0 && task.active_z_start < image.slice_offsets.size()) {
-            const size_t start_byte = static_cast<size_t>(image.slice_offsets[task.active_z_start]);
-            task.current_offset = start_byte;
-            task.last_submitted_slice = task.active_z_start;
-        }
-
-        const size_t needed = (std::max)(max_batch_size, size_t{1});
-        task.staging_buffer = runtime.UploadStagingBuffer(needed, true);
-
-        task.initialized = true;
-    }
-
-    const u32 total_slices = image.info.size.depth;
-    const u32 effective_end =
-        (task.is_sparse && (async_unswizzle_slices_per_batch == 0 || !task.delta_mask.empty()))
-            ? task.active_z_end
-            : total_slices;
-    const u32 batch = (async_unswizzle_slices_per_batch == 0)
-        ? effective_end
-        : async_unswizzle_slices_per_batch;
-
-    const u32 z_src = task.last_submitted_slice;
-    const u32 z_want = (std::min)(z_src + batch, effective_end);
-    const u32 z_count_current = (z_want > z_src) ? (z_want - z_src) : 0;
-
-    size_t current_group_off = 0;
-    size_t current_group_end = task.total_size;
-
-    if (z_count_current > 0) {
-        const u32 group_slices = (std::min)(1u << task.swizzle_block_depth, total_slices);
-        const u32 z_group_start = (z_src / group_slices) * group_slices;
-        const u32 z_group_end_excl = Common::AlignUp(z_src + z_count_current, group_slices);
-        const u32 z_group_count = (std::min)(z_group_end_excl, total_slices) - z_group_start;
-
-        current_group_off = (z_group_start < image.slice_offsets.size())
-            ? static_cast<size_t>(image.slice_offsets[z_group_start]) : 0;
-        current_group_end = (z_group_start + z_group_count < image.slice_offsets.size())
-            ? static_cast<size_t>(image.slice_offsets[z_group_start + z_group_count]) : task.total_size;
-    } else {
-        current_group_off = task.total_size;
-        current_group_end = task.total_size;
-    }
-
-    if (task.current_offset < current_group_end) {
-        u8* const staging_base = task.staging_buffer.mapped_span.data();
-
-        const size_t remaining = current_group_end - task.current_offset;
-        const size_t copy_amount = remaining;
-
-        const size_t read_start = task.current_offset;
-        const size_t read_end = read_start + copy_amount;
-
-        const size_t buffer_offset_start = read_start - current_group_off;
-
-        if (task.is_sparse) {
-            ReadSparseCoalesced(task, image, staging_base, current_group_off, read_start, read_end);
-        } else {
-            gpu_memory->ReadBlockUnsafe(image.gpu_addr + read_start, staging_base + buffer_offset_start,
-                                        copy_amount);
-        }
+        gpu_memory->ReadBlock(image.gpu_addr + task.current_offset,
+                              task.staging_buffer.mapped_span.data() + task.current_offset,
+                              copy_amount);
         task.current_offset += copy_amount;
     }
 
-    const size_t active_end_byte = (task.active_z_end < image.slice_offsets.size())
-        ? static_cast<size_t>(image.slice_offsets[task.active_z_end]) : task.total_size;
-    const bool is_final_batch = task.current_offset >= active_end_byte;
-    const bool batch_ready = task.current_offset >= current_group_end;
+    const bool is_final_batch = task.current_offset >= task.total_size;
+    const size_t bytes_ready = task.current_offset - task.last_submitted_offset;
+    const u32 complete_slices = static_cast<u32>(bytes_ready / task.bytes_per_slice);
 
-    if (!task.cpu_job_in_flight && z_src < effective_end && (batch_ready || is_final_batch) &&
-        z_count_current > 0) {
-        const u32 z_image = z_src;
+    if (complete_slices >= swizzle_slices_per_batch || (is_final_batch && complete_slices > 0)) {
+        const u32 z_start = static_cast<u32>(task.last_submitted_offset / task.bytes_per_slice);
+        const u32 slices_to_process = (std::min)(complete_slices, swizzle_slices_per_batch);
+        const u32 z_count = (std::min)(slices_to_process, image.info.size.depth - z_start);
 
-        bool any_data = true;
-        if (task.is_sparse && !task.slice_has_data.empty()) {
-            any_data = false;
-            for (u32 z = z_src; z < z_src + z_count_current; ++z) {
-                if (z < task.slice_has_data.size() && task.slice_has_data[z]) {
-                    any_data = true;
-                    break;
-                }
-            }
-        }
-
-        const u32 aligned_width = Common::AlignUp(image.info.size.width, 4u);
-        const u32 aligned_height = Common::AlignUp(image.info.size.height, 4u);
-
-        if (!any_data) {
-            // I had no choice but to do this otherwise the area around the data within the texture will be filled with uninitialized junk from VRAM
-            const size_t upload_size = static_cast<size_t>(z_count_current) * task.bytes_per_slice;
-            auto upload_staging = runtime.UploadStagingBuffer(upload_size);
-            std::memset(upload_staging.mapped_span.data(), 0, upload_size);
-
-            const BufferImageCopy copy{
-                .buffer_offset = 0,
-                .buffer_size = upload_size,
-                .buffer_row_length = aligned_width,
-                .buffer_image_height = aligned_height,
-                .image_subresource =
-                    {
-                        .base_level = 0,
-                        .base_layer = 0,
-                        .num_layers = 1,
-                    },
-                .image_offset = {0, 0, static_cast<s32>(z_image)},
-                .image_extent = {image.info.size.width, image.info.size.height, z_count_current},
-            };
-            const std::array copies{copy};
-            image.UploadMemory(upload_staging, copies);
-            runtime.InsertUploadMemoryBarrier();
-
-            task.last_submitted_slice += z_count_current;
-        } else {
-            const u32 group_slices = (std::min)(1u << task.swizzle_block_depth, total_slices);
-            const u32 z_group_start = (z_src / group_slices) * group_slices;
-            const u32 z_group_end_excl = Common::AlignUp(z_src + z_count_current, group_slices);
-            const u32 z_group_count = (std::min)(z_group_end_excl, total_slices) - z_group_start;
-
-            const size_t group_guest_off = (z_group_start < image.slice_offsets.size())
-                ? static_cast<size_t>(image.slice_offsets[z_group_start]) : 0;
-            const size_t group_guest_end = (z_group_start + z_group_count < image.slice_offsets.size())
-                ? static_cast<size_t>(image.slice_offsets[z_group_start + z_group_count]) : task.total_size;
-            const size_t group_guest_size = group_guest_end - group_guest_off;
-
-            const u8* const staging_base = task.staging_buffer.mapped_span.data();
-            std::span<const u8> swizzled_batch(staging_base, group_guest_size);
-
-            const size_t group_linear_size = static_cast<size_t>(z_group_count) * task.bytes_per_slice;
-
-            task.cpu_job_in_flight = true;
-            AsyncCpuUnswizzleChunk* const chunk = &AcquireCpuChunk(task);
-            chunk->z_src = z_src;
-            chunk->z_image = z_image;
-            chunk->z_count = z_count_current;
-            chunk->group_z_start = z_group_start;
-            if (chunk->linear_staging_capacity < group_linear_size) {
-                if (chunk->linear_staging_capacity > 0) {
-                    runtime.FreeDeferredStagingBuffer(chunk->linear_staging);
-                }
-                chunk->linear_staging = runtime.UploadStagingBuffer(group_linear_size, true);
-                chunk->linear_staging_capacity = group_linear_size;
-            }
-
-            boost::container::small_vector<std::pair<u32, u32>, 32> subranges;
-            for (u32 sub_start = 0; sub_start < z_group_count; sub_start += group_slices) {
-                const u32 sub_count = (std::min)(group_slices, z_group_count - sub_start);
-                subranges.emplace_back(sub_start, sub_count);
-            }
-
-            const size_t worker_count = texture_unswizzle_worker.NumWorkers();
-            const size_t groups_per_job = subranges.empty()
-                ? size_t{1}
-                : (std::max)(size_t{1}, Common::DivCeil(subranges.size(), worker_count));
-
-            boost::container::small_vector<std::pair<u32, u32>, 32> jobs;
-            for (size_t i = 0; i < subranges.size(); i += groups_per_job) {
-                const size_t end = (std::min)(i + groups_per_job, subranges.size());
-                const u32 job_start = subranges[i].first;
-                const u32 job_end = subranges[end - 1].first + subranges[end - 1].second;
-                jobs.emplace_back(job_start, job_end - job_start);
-            }
-
-            chunk->jobs_pending.store(jobs.size(), std::memory_order_relaxed);
-
-            for (const auto& [sub_start, sub_count] : jobs) {
-                const size_t sub_guest_off = (z_group_start + sub_start < image.slice_offsets.size())
-                    ? static_cast<size_t>(image.slice_offsets[z_group_start + sub_start]) - group_guest_off
-                    : (static_cast<size_t>(sub_start) * task.bytes_per_slice);
-                const size_t sub_guest_end =
-                    (z_group_start + sub_start + sub_count < image.slice_offsets.size())
-                        ? static_cast<size_t>(image.slice_offsets[z_group_start + sub_start + sub_count]) -
-                              group_guest_off
-                        : group_guest_size;
-                const size_t sub_guest_size = sub_guest_end - sub_guest_off;
-
-                const size_t sub_linear_off = static_cast<size_t>(sub_start) * task.bytes_per_slice;
-                const size_t sub_linear_size = static_cast<size_t>(sub_count) * task.bytes_per_slice;
-
-                const u8* const swizzled_base = swizzled_batch.data();
-                u8* const linear_base = chunk->linear_staging.mapped_span.data();
-
-                texture_unswizzle_worker.QueueWork(
-                    [chunk, swizzled_base, sub_guest_off, sub_guest_size, linear_base, sub_linear_off,
-                     sub_linear_size, bytes_per_block = task.bytes_per_block,
-                     num_tiles = task.cpu_num_tiles, sub_count, block = task.cpu_block,
-                     stride_alignment = task.cpu_stride_alignment]() mutable {
-                        std::span<const u8> job_swizzled(swizzled_base + sub_guest_off, sub_guest_size);
-                        std::span<u8> job_linear(linear_base + sub_linear_off, sub_linear_size);
-                        UnswizzleTexture(job_linear, job_swizzled, bytes_per_block, num_tiles.width,
-                                         num_tiles.height, sub_count, block.height, block.depth,
-                                         stride_alignment);
-                        chunk->jobs_pending.fetch_sub(1, std::memory_order_acq_rel);
-                    });
-            }
-        }
-    }
-
-    if (task.cpu_job_in_flight) {
-        AsyncCpuUnswizzleChunk& chunk = AcquireCpuChunk(task);
-        if (chunk.jobs_pending.load(std::memory_order_acquire) == 0) {
-            const size_t offset_slices = chunk.z_src - chunk.group_z_start;
-            const size_t upload_offset = offset_slices * task.bytes_per_slice;
-            const size_t upload_size = static_cast<size_t>(chunk.z_count) * task.bytes_per_slice;
-            const u32 aligned_width = Common::AlignUp(image.info.size.width, 4u);
-            const u32 aligned_height = Common::AlignUp(image.info.size.height, 4u);
-
-            const BufferImageCopy copy{
-                .buffer_offset = upload_offset,
-                .buffer_size = upload_size,
-                .buffer_row_length = aligned_width,
-                .buffer_image_height = aligned_height,
-                .image_subresource =
-                    {
-                        .base_level = 0,
-                        .base_layer = 0,
-                        .num_layers = 1,
-                    },
-                .image_offset = {0, 0, static_cast<s32>(chunk.z_image)},
-                .image_extent = {image.info.size.width, image.info.size.height, chunk.z_count},
-            };
-            const std::array copies{copy};
-            image.UploadMemory(chunk.linear_staging, copies);
-            runtime.InsertUploadMemoryBarrier();
-
-            task.last_submitted_slice += chunk.z_count;
-            task.cpu_job_in_flight = false;
+        if (z_count > 0) {
+            const auto uploads = FullUploadSwizzles(task.info);
+            NoteWriteRecorded(image, "async decode");
+            runtime.AccelerateImageUpload(image, task.staging_buffer, uploads, z_start, z_count);
+            task.last_submitted_offset += (static_cast<size_t>(z_count) * task.bytes_per_slice);
         }
     }
 
     // Check if complete
-    const u32 slices_submitted = task.last_submitted_slice;
-    const bool all_submitted = slices_submitted >= effective_end;
+    const u32 slices_submitted = static_cast<u32>(task.last_submitted_offset / task.bytes_per_slice);
+    const bool all_slices_submitted = slices_submitted >= image.info.size.depth;
 
-    if (is_final_batch && all_submitted && !task.cpu_job_in_flight) {
+    if (is_final_batch && all_slices_submitted) {
         runtime.FreeDeferredStagingBuffer(task.staging_buffer);
-        ReleaseCpuChunk(task);
         image.flags &= ~ImageFlagBits::IsDecoding;
-        unswizzle_queue.erase(unswizzle_queue.begin());
+        unswizzle_queue.pop_front();
+
+        // Wait 4 frames to process the next entry
+        current_unswizzle_frame = 4u;
     }
 }
 
 template <class P>
-TextureCache<P>::AsyncCpuUnswizzleChunk& TextureCache<P>::AcquireCpuChunk(
-    PendingUnswizzle& task) {
-    if (!task.cpu_chunk_slot) {
-        const auto it = std::ranges::find(cpu_chunk_slot_used, false);
-        ASSERT_MSG(it != cpu_chunk_slot_used.end(),
-                   "Ran out of CPU unswizzle chunk pool slots; pool and queue capacity have "
-                   "gone out of sync");
-        *it = true;
-        task.cpu_chunk_slot = static_cast<size_t>(std::distance(cpu_chunk_slot_used.begin(), it));
-    }
-    return cpu_chunk_pool[*task.cpu_chunk_slot];
-}
-
-template <class P>
-void TextureCache<P>::ReleaseCpuChunk(PendingUnswizzle& task) {
-    if (!task.cpu_chunk_slot) {
-        return;
-    }
-    const size_t slot = *task.cpu_chunk_slot;
-    AsyncCpuUnswizzleChunk& chunk = cpu_chunk_pool[slot];
-    if (chunk.linear_staging_capacity > 0) {
-        runtime.FreeDeferredStagingBuffer(chunk.linear_staging);
-        chunk.linear_staging_capacity = 0;
-    }
-    chunk.jobs_pending.store(0, std::memory_order_relaxed);
-    cpu_chunk_slot_used[slot] = false;
-    task.cpu_chunk_slot.reset();
-}
-
-template <class P>
-bool TextureCache<P>::ScaleUp(Image& image) {
+bool TextureCache<P>::ScaleUp(Image& image, bool ignore_contents) {
     const bool has_copy = image.HasScaled();
-    const bool rescaled = image.ScaleUp();
+    const bool rescaled = image.ScaleUp(ignore_contents);
     if (!has_copy && image.HasScaled()) {
         total_used_memory += GetScaledImageSizeBytes(image);
     }
@@ -3619,6 +4369,7 @@ ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,
 
 template <class P>
 ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DAddr cpu_addr) {
+    VideoCore::FrameDiag::ScopedTimer join_timer{VideoCore::FrameDiag::Counter::JoinImagesUs};
     ImageInfo new_info = info;
     const size_t size_bytes = CalculateGuestSizeInBytes(new_info);
     const bool broken_views = runtime.HasBrokenTextureViewFormats();
@@ -3671,6 +4422,12 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             join_right_aliased_ids.push_back(overlap_id);
             overlap.flags |= ImageFlagBits::Alias;
             join_copies_to_do.emplace_back(JoinCopy{true, overlap_id});
+        } else if (IsSameSurface(new_image_base, overlap)) {
+            // Another size of the same surface (EDEN_SURFACE_MODEL): aliased texel for texel, so
+            // a size drawn into the surface's largest image is read by the others.
+            join_left_aliased_ids.push_back(overlap_id);
+            overlap.flags |= ImageFlagBits::Alias;
+            join_copies_to_do.emplace_back(JoinCopy{true, overlap_id});
         } else {
             join_bad_overlap_ids.push_back(overlap_id);
         }
@@ -3714,9 +4471,46 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         }
     }
 
-    const ImageId new_image_id = slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+    BcnCreation bcn_creation;
+    if constexpr (requires { runtime.pending_bcn; }) {
+        bcn_creation = FindBcnReplacement(new_info, gpu_addr);
+        runtime.pending_bcn = bcn_creation.entry.get();
+    }
+    bool uncompressed = false;
+    if constexpr (requires { runtime.pending_uncompressed; }) {
+        uncompressed = uncompressed_surfaces.contains(SurfaceKey(gpu_addr, new_info.format));
+        runtime.pending_uncompressed = uncompressed;
+    }
+    const ImageId new_image_id = [&] {
+        VideoCore::FrameDiag::ScopedTimer alloc{VideoCore::FrameDiag::Counter::ImageAllocUs};
+        return slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+    }();
+    if constexpr (requires { runtime.pending_uncompressed; }) {
+        runtime.pending_uncompressed = false;
+    }
     Image& new_image = slot_images[new_image_id];
-    Common::Kledd::GetFrameStats().images_created.fetch_add(1, std::memory_order_relaxed);
+    // Already uncompressed: nothing to replace when a draw samples it while it's bound.
+    new_image.read_while_attached = uncompressed;
+    new_image.serial = ++next_image_serial;
+    if (image_serials.size() <= new_image_id.index) {
+        image_serials.resize(new_image_id.index + 1);
+    }
+    image_serials[new_image_id.index] = new_image.serial;
+    new_image.slot_index = new_image_id.index;
+    if (image_states.size() <= new_image_id.index) {
+        image_states.resize(new_image_id.index + 1);
+    }
+    image_states[new_image_id.index] = ImageState{};
+    VideoCore::VicDiag::ImageEvent("create", new_image);
+    if constexpr (requires { runtime.pending_bcn; }) {
+        runtime.pending_bcn = nullptr;
+        if (bcn_creation.entry && True(new_image.flags & ImageFlagBits::BcnCached)) {
+            new_image.bcn = std::move(bcn_creation.entry);
+            new_image.bcn_levels = std::move(bcn_creation.level_states);
+            new_image.bcn_verified_first = bcn_creation.verified_first;
+            new_image.bcn_verified_end = bcn_creation.verified_end;
+        }
+    }
 
     new_image.allocation_tick = frame_tick;
 
@@ -3728,8 +4522,18 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
     for (const ImageId overlap_id : join_ignore_textures) {
         Image& overlap = slot_images[overlap_id];
         if (True(overlap.flags & ImageFlagBits::GpuModified)) {
-            Common::Kledd::GetFrameStats().join_dropped_gpu.fetch_add(1,
-                                                                     std::memory_order_relaxed);
+            if (VideoCore::FrameDiag::Enabled()) {
+                // Its GPU-written data is lost: a suspect for rare glitches (the light probe orbs).
+                const std::string what = std::format(
+                    "GPU-written {} {}x{}x{} levels {} at 0x{:x} dropped ({}) under a new {} {}x{} "
+                    "at 0x{:x}",
+                    overlap.info.format, overlap.info.size.width, overlap.info.size.height,
+                    overlap.info.size.depth, overlap.info.resources.levels, overlap.gpu_addr,
+                    True(overlap.flags & ImageFlagBits::Remapped) ? "remapped" : "other backing",
+                    new_info.format, new_info.size.width, new_info.size.height, gpu_addr);
+                LOG_WARNING(HW_GPU, "{}", what);
+                VideoCore::FrameDiag::RequestCapture(what);
+            }
             UNIMPLEMENTED();
         }
         if (True(overlap.flags & ImageFlagBits::Tracked)) {
@@ -3739,14 +4543,13 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         DeleteImage(overlap_id);
     }
 
-    // TODO: Only upload what we need
-    RefreshContents(new_image, new_image_id);
-
-    if (can_rescale) {
-        ScaleUp(new_image);
-    } else {
-        ScaleDown(new_image);
-    }
+    // The guest data is uploaded on first use (PrepareImage), not now: a first use that overwrites
+    // the whole image (a full clear) doesn't need it, and an image never used costs nothing.
+    // Images built from others upload now, before the others' GPU data is copied in; sparse and
+    // BCn images keep their own upload paths.
+    const bool upload_now = !join_copies_to_do.empty() || !join_left_aliased_ids.empty() ||
+                            !join_right_aliased_ids.empty() ||
+                            True(new_image.flags & ImageFlagBits::Sparse) || new_image.bcn;
 
     std::ranges::sort(join_copies_to_do, [this](const JoinCopy& lhs, const JoinCopy& rhs) {
         const ImageBase& lhs_image = slot_images[lhs.id];
@@ -3762,15 +4565,20 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             continue;
         }
         join_alias_indices.emplace(aliased_id, alias_index);
+        // It has a new alias, which its next read may need to copy from.
+        ImageNeedsCheck(aliased);
         new_image.flags |= ImageFlagBits::Alias;
     }
     for (const ImageId aliased_id : join_left_aliased_ids) {
         ImageBase& aliased = slot_images[aliased_id];
         size_t alias_index = new_image_base.aliased_images.size();
-        if (!AddImageAlias(aliased, new_image_base, aliased_id, new_image_id)) {
+        if (!AddImageAlias(aliased, new_image_base, aliased_id, new_image_id,
+                           IsSameSurface(aliased, new_image_base))) {
             continue;
         }
         join_alias_indices.emplace(aliased_id, alias_index);
+        // It has a new alias, which its next read may need to copy from.
+        ImageNeedsCheck(aliased);
         new_image.flags |= ImageFlagBits::Alias;
     }
     for (const ImageId aliased_id : join_bad_overlap_ids) {
@@ -3787,9 +4595,57 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         }
     }
 
-    for (const auto& copy_object : join_copies_to_do) {
+    // The copies run oldest first: one from an alias that covers the whole image makes the
+    // upload and the copies before it invisible, so they are skipped (dynamic resolution: a new
+    // size would otherwise upload guest memory and copy from every older size, all overwritten).
+    size_t first_copy = 0;
+    bool covered = false;
+    for (size_t i = join_copies_to_do.size(); i-- > 0;) {
+        const JoinCopy& copy_object = join_copies_to_do[i];
+        if (!copy_object.is_alias) {
+            continue;
+        }
+        const Image& overlap = slot_images[copy_object.id];
+        const auto alias_pointer = join_alias_indices.find(copy_object.id);
+        if (overlap.IsSafeGpuCopy() && overlap.info.num_samples == new_image.info.num_samples &&
+            alias_pointer != join_alias_indices.end() &&
+            AliasCopyCovers(new_image, new_image.aliased_images[alias_pointer->second])) {
+            first_copy = i;
+            covered = true;
+            break;
+        }
+    }
+    if (upload_now) {
+        // What the alias copies below write (from first_copy on).
+        std::vector<TexelRect> covered_rects;
+        for (size_t i = first_copy; i < join_copies_to_do.size(); ++i) {
+            const JoinCopy& copy_object = join_copies_to_do[i];
+            const Image& overlap = slot_images[copy_object.id];
+            const auto alias_pointer = join_alias_indices.find(copy_object.id);
+            if (copy_object.is_alias && overlap.IsSafeGpuCopy() &&
+                overlap.info.num_samples == new_image.info.num_samples &&
+                alias_pointer != join_alias_indices.end()) {
+                AddAliasCopyRects(new_image, new_image.aliased_images[alias_pointer->second],
+                                  covered_rects);
+            }
+        }
+        RefreshContents(new_image, new_image_id, covered_rects);
+    }
+    if (can_rescale) {
+        ScaleUp(new_image, !upload_now || covered);
+    } else {
+        ScaleDown(new_image);
+    }
+    VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::AliasCopiesSkipped, first_copy);
+
+    for (size_t copy_index = 0; copy_index < join_copies_to_do.size(); ++copy_index) {
+        const JoinCopy& copy_object = join_copies_to_do[copy_index];
+        const bool overwritten = copy_index < first_copy;
         Image& overlap = slot_images[copy_object.id];
         if (copy_object.is_alias) {
+            if (overwritten) {
+                continue;
+            }
             if (!overlap.IsSafeGpuCopy()) {
                 continue;
             }
@@ -3811,13 +4667,19 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             const SubresourceBase base = new_image.TryFindBase(overlap.gpu_addr).value();
             const u32 up_scale = can_rescale ? resolution.up_scale : 1;
             const u32 down_shift = can_rescale ? resolution.down_shift : 0;
-            auto copies = MakeShrinkImageCopies(new_info, overlap.info, base, up_scale, down_shift);
-            if (overlap.info.num_samples != new_image.info.num_samples) {
-                runtime.CopyImageMSAA(new_image, overlap, copies);
-            } else {
-                runtime.CopyImage(new_image, overlap, copies);
-            }
             new_image.modification_tick = overlap.modification_tick;
+            if (!overwritten) {
+                auto copies =
+                    MakeShrinkImageCopies(new_info, overlap.info, base, up_scale, down_shift);
+                new_image.used_by_commands = true;
+                overlap.used_by_commands = true;
+                NoteWriteRecorded(new_image, "join copy");
+                if (overlap.info.num_samples != new_image.info.num_samples) {
+                    runtime.CopyImageMSAA(new_image, overlap, copies);
+                } else {
+                    runtime.CopyImage(new_image, overlap, copies);
+                }
+            }
         }
         if (True(overlap.flags & ImageFlagBits::Tracked)) {
             UntrackImage(overlap, copy_object.id);
@@ -3826,14 +4688,55 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
         DeleteImage(copy_object.id);
     }
 
+    VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::ImagesCreated);
     RegisterImage(new_image_id);
     return new_image_id;
+}
+
+template <class P>
+bool TextureCache<P>::HasGpuModifiedData(ImageId image_id) const {
+    // An alias drawn to more recently holds the surface's newest data, which is copied into this
+    // image when it is prepared.
+    const ImageBase& image = slot_images[image_id];
+    if (True(image.flags & ImageFlagBits::GpuModified)) {
+        return true;
+    }
+    return std::ranges::any_of(image.aliased_images, [&](const AliasedImage& alias) {
+        const ImageBase& other = slot_images[alias.id];
+        return True(other.flags & ImageFlagBits::GpuModified) &&
+               other.modification_tick > image.modification_tick;
+    });
+}
+
+template <class P>
+bool TextureCache<P>::IsSurfaceGpuModified(const ImageInfo& info, GPUVAddr gpu_addr) {
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    return cpu_addr && IsRegionGpuModified(*cpu_addr, CalculateGuestSizeInBytes(info));
+}
+
+template <class P>
+const ImageBase* TextureCache<P>::FormatHintImage(const ImageInfo& info, GPUVAddr gpu_addr) {
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return nullptr;
+    }
+    const ImageBase* hint = nullptr;
+    ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), [&](ImageId, ImageBase& image) {
+        if (image.gpu_addr == gpu_addr &&
+            BytesPerBlock(image.info.format) == BytesPerBlock(info.format) &&
+            (!hint || image.modification_tick > hint->modification_tick)) {
+            hint = &image;
+        }
+        return false;
+    });
+    return hint;
 }
 
 template <class P>
 std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImages(
     const Tegra::Engines::Fermi2D::Surface& dst, const Tegra::Engines::Fermi2D::Surface& src,
     const Tegra::Engines::Fermi2D::Config& copy) {
+    bool surface_blit_dst = false;
 
     constexpr auto FIND_OPTIONS = RelaxedOptions::Samples;
     const GPUVAddr dst_addr = dst.Address();
@@ -3852,19 +4755,44 @@ std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImag
         has_deleted_images = false;
         src_id = FindImage(src_info, src_addr, try_options);
         dst_id = FindImage(dst_info, dst_addr, try_options);
+        // A blit that writes only inside a smaller image of the destination's layout (dynamic
+        // resolution: the 2D engine describes the padded surface) writes into that image, as a
+        // render target does: nothing outside it is written, so nothing is lost, and the two
+        // need no copies between them.
+        if (dst_info.num_samples == 1 && copy.dst_x0 >= 0 && copy.dst_y0 >= 0 &&
+            copy.dst_x1 > copy.dst_x0 && copy.dst_y1 > copy.dst_y0) {
+            if (const ImageId stand_in =
+                    FindSameLayoutImage(dst_info, dst_addr, static_cast<u32>(copy.dst_x1),
+                                        static_cast<u32>(copy.dst_y1), "2D blit")) {
+                dst_id = stand_in;
+            }
+        }
+        // Likewise a blit that reads only inside a smaller image of the source's layout reads it,
+        // when that image holds the newest data (else the larger one is read, as before).
+        if (src_info.num_samples == 1 && copy.src_x0 >= 0 && copy.src_y0 >= 0 &&
+            copy.src_x1 > copy.src_x0 && copy.src_y1 > copy.src_y0) {
+            // A filtered read at the rectangle's edge also reads the next texel.
+            const u32 margin = copy.filter == Tegra::Engines::Fermi2D::Filter::Point ? 0 : 1;
+            if (const ImageId stand_in = FindSameLayoutImage(
+                    src_info, src_addr, static_cast<u32>(copy.src_x1) + margin,
+                    static_cast<u32>(copy.src_y1) + margin, "2D blit source");
+                stand_in && (!src_id || slot_images[stand_in].modification_tick >=
+                                            slot_images[src_id].modification_tick)) {
+                src_id = stand_in;
+            }
+        }
         if (!copy.must_accelerate) {
-            do {
-                if (!src_id && !dst_id) {
-                    return std::nullopt;
-                }
-                if (src_id && True(slot_images[src_id].flags & ImageFlagBits::GpuModified)) {
-                    break;
-                }
-                if (dst_id && True(slot_images[dst_id].flags & ImageFlagBits::GpuModified)) {
-                    break;
-                }
+            // The copy is left to the CPU only when guest memory is current. Without an image of
+            // the surface's exact size, any image in its memory may hold newer data (a render
+            // target drawn into a same-layout image, other sizes): the blit then runs on the GPU
+            // with images created for it.
+            const bool src_gpu =
+                src_id ? HasGpuModifiedData(src_id) : IsSurfaceGpuModified(src_info, src_addr);
+            const bool dst_gpu =
+                dst_id ? HasGpuModifiedData(dst_id) : IsSurfaceGpuModified(dst_info, dst_addr);
+            if (!src_gpu && !dst_gpu) {
                 return std::nullopt;
-            } while (false);
+            }
         }
         const ImageBase* const src_image = src_id ? &slot_images[src_id] : nullptr;
         if (src_image && src_image->info.num_samples > 1) {
@@ -3878,9 +4806,83 @@ std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImag
         }
         if (can_be_depth_blit) {
             const ImageBase* const dst_image = dst_id ? &slot_images[dst_id] : nullptr;
-            DeduceBlitImages(dst_info, src_info, dst_image, src_image);
+            // A surface without an image of its exact size takes its format from the newest
+            // image at its address (the 2D engine describes depth buffers as color).
+            DeduceBlitImages(dst_info, src_info,
+                             dst_image ? dst_image : FormatHintImage(dst_info, dst_addr),
+                             src_image ? src_image : FormatHintImage(src_info, src_addr));
             if (GetFormatType(dst_info.format) != GetFormatType(src_info.format)) {
                 continue;
+            }
+        }
+        // After the formats are known (the 2D engine describes depth buffers as color).
+        // Surface model: the 2D engine reads and writes the surface's largest image as render
+        // targets and textures do, where that is exact. A write changes only its rectangle. A
+        // read is exact when it reads nothing past the surface's own size: unfiltered (point or
+        // 1:1), or filtered with the rectangle and the next texel inside the surface (the engine
+        // clamps at the surface's edge, the larger image has texels there).
+        if (IsSurfaceModelEnabled()) {
+            const ImageId exact_src_id = src_id;
+            const ImageId exact_dst_id = dst_id;
+            if (dst_info.num_samples == 1 && copy.dst_x0 >= 0 && copy.dst_y0 >= 0 &&
+                copy.dst_x1 > copy.dst_x0 && copy.dst_y1 > copy.dst_y0) {
+                // Holding the whole destination surface: it records its layout for guest reads.
+                if (const ImageId group = FindSurfaceBlitImage(
+                        dst_info, dst_addr,
+                        (std::max)(static_cast<u32>(copy.dst_x1), dst_info.size.width),
+                        (std::max)(static_cast<u32>(copy.dst_y1), dst_info.size.height), false);
+                    group && (!dst_id || slot_images[group].info.size.width *
+                                                 u64{slot_images[group].info.size.height} >
+                                             slot_images[dst_id].info.size.width *
+                                                 u64{slot_images[dst_id].info.size.height})) {
+                    dst_id = group;
+                    surface_blit_dst = true;
+                }
+            }
+            const bool same_scale = copy.src_x1 - copy.src_x0 == copy.dst_x1 - copy.dst_x0 &&
+                                    copy.src_y1 - copy.src_y0 == copy.dst_y1 - copy.dst_y0;
+            const bool unfiltered =
+                copy.filter == Tegra::Engines::Fermi2D::Filter::Point || same_scale;
+            const s64 margin = unfiltered ? 0 : 1;
+            if (src_info.num_samples == 1 && copy.src_x0 >= 0 && copy.src_y0 >= 0 &&
+                copy.src_x1 > copy.src_x0 && copy.src_y1 > copy.src_y0 &&
+                (unfiltered || (copy.src_x1 + margin <= s64{src_info.size.width} &&
+                                copy.src_y1 + margin <= s64{src_info.size.height}))) {
+                if (const ImageId group = FindSurfaceBlitImage(
+                        src_info, src_addr, static_cast<u32>(copy.src_x1 + margin),
+                        static_cast<u32>(copy.src_y1 + margin), true);
+                    group && (!src_id || slot_images[group].modification_tick >=
+                                             slot_images[src_id].modification_tick)) {
+                    src_id = group;
+                }
+            }
+            if (VideoCore::FrameDiag::Enabled() &&
+                (src_id != exact_src_id || dst_id != exact_dst_id)) {
+                static std::map<std::string, u64> kinds;
+                const auto size_of = [this](ImageId id) {
+                    return id ? std::format("{}x{}", slot_images[id].info.size.width,
+                                            slot_images[id].info.size.height)
+                              : std::string{"none"};
+                };
+                const std::string key = std::format(
+                    "src {} {}x{} rect {},{}-{},{} image {} -> {} | dst {} {}x{} rect {},{}-{},{} "
+                    "image {} -> {} | filter {}",
+                    static_cast<u32>(src_info.format), src_info.size.width, src_info.size.height,
+                    copy.src_x0, copy.src_y0, copy.src_x1, copy.src_y1, size_of(exact_src_id),
+                    size_of(src_id), static_cast<u32>(dst_info.format), dst_info.size.width,
+                    dst_info.size.height, copy.dst_x0, copy.dst_y0, copy.dst_x1, copy.dst_y1,
+                    size_of(exact_dst_id), size_of(dst_id), static_cast<u32>(copy.filter));
+                const u64 count = ++kinds[key];
+                if (kinds.size() < 256 && (count == 1 || count == 100 || count == 10000)) {
+                    LOG_INFO(HW_GPU, "Surface model blit (x{}): {}", count, key);
+                }
+            }
+            if (src_id == dst_id && exact_src_id != exact_dst_id) {
+                // Two surfaces that share an image now: the blit's rectangles could overlap in
+                // it. Their own images, as before.
+                src_id = exact_src_id;
+                dst_id = exact_dst_id;
+                surface_blit_dst = false;
             }
         }
         if (!src_id) {
@@ -3906,12 +4908,111 @@ std::optional<typename TextureCache<P>::BlitImages> TextureCache<P>::GetBlitImag
             dst_id = FindOrInsertImage(dst_info, dst_addr, RelaxedOptions{});
         } while (has_deleted_images);
     }
+    if (surface_blit_dst) {
+        // Written in the destination surface's layout (guest reads of the memory get it), and
+        // texture views decided on its smaller images are decided again.
+        ImageBase& written = slot_images[dst_id];
+        if (written.info.size.width != dst_info.size.width ||
+            written.info.size.height != dst_info.size.height) {
+            written.written_layout = dst_info;
+        } else {
+            written.written_layout.reset();
+        }
+        DropSurfaceOwnViews(dst_id);
+    }
     return {BlitImages{
         .dst_id = dst_id,
         .src_id = src_id,
         .dst_format = dst_info.format,
         .src_format = src_info.format,
     }};
+}
+
+template <class P>
+bool TextureCache<P>::IsSurfaceModelEnabled() const noexcept {
+    const bool enabled = IsSurfaceModelActive();
+    return enabled;
+}
+
+template <class P>
+ImageId TextureCache<P>::FindSurfaceBlitImage(const ImageInfo& info, GPUVAddr gpu_addr,
+                                              u32 width, u32 height, bool gpu_written) {
+    // The largest image of the surface (same address, format, a single 2D level and layer) that
+    // holds texels [0, width) x [0, height); for a read, one the GPU wrote.
+    if (info.type != ImageType::e2D || info.resources.levels != 1 ||
+        info.resources.layers != 1) {
+        return ImageId{};
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return ImageId{};
+    }
+    ImageId best_id{};
+    ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), [&](ImageId existing_id,
+                                                                        ImageBase& existing) {
+        const ImageInfo& e = existing.info;
+        if (existing.gpu_addr != gpu_addr || True(existing.flags & ImageFlagBits::Remapped) ||
+            True(existing.flags & ImageFlagBits::Sparse) || existing.bcn ||
+            e.type != ImageType::e2D || e.resources.levels != 1 || e.resources.layers != 1 ||
+            e.num_samples != 1 || !IsSameSurfaceFormat(e.format, info.format) ||
+            e.size.width < width || e.size.height < height ||
+            (gpu_written && !existing.IsSafeGpuCopy()) ||
+            (info.rescaleable && !e.rescaleable) || (info.downscaleable && !e.downscaleable)) {
+            return false;
+        }
+        if (best_id) {
+            const ImageBase& best = slot_images[best_id];
+            const u64 area = u64{e.size.width} * e.size.height;
+            const u64 best_area = u64{best.info.size.width} * best.info.size.height;
+            if (area < best_area ||
+                (area == best_area && existing.modification_tick <= best.modification_tick)) {
+                return false;
+            }
+        }
+        best_id = existing_id;
+        return false;
+    });
+    return best_id;
+}
+
+template <class P>
+ImageId TextureCache<P>::FindSurfaceDmaImage(const ImageInfo& info, GPUVAddr gpu_addr,
+                                             bool is_upload) {
+    // Surface model: a surface without an image of its layout is held by a larger image of it
+    // (render targets and blits write those). The copy engine copies raw bytes at texel offsets
+    // from the top-left, so the newest written single-level 2D image there holding the surface's
+    // rows (in bytes) and height has them at the same coordinates.
+    if (info.type == ImageType::Linear || info.resources.levels != 1 ||
+        info.resources.layers != 1) {
+        return ImageId{};
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return ImageId{};
+    }
+    // The copy engine describes surfaces in its own texel size (often bytes): compare rows in
+    // bytes.
+    const u64 row_bytes = u64{info.size.width} * VideoCore::Surface::BytesPerBlock(info.format);
+    ImageId best_id{};
+    ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), [&](ImageId existing_id,
+                                                                        ImageBase& existing) {
+        const ImageInfo& e = existing.info;
+        if (existing.gpu_addr != gpu_addr || True(existing.flags & ImageFlagBits::Remapped) ||
+            True(existing.flags & ImageFlagBits::Sparse) || existing.bcn ||
+            e.type != ImageType::e2D || e.resources.levels != 1 || e.resources.layers != 1 ||
+            e.num_samples != 1 || VideoCore::Surface::DefaultBlockWidth(e.format) != 1 ||
+            u64{e.size.width} * VideoCore::Surface::BytesPerBlock(e.format) < row_bytes ||
+            row_bytes % VideoCore::Surface::BytesPerBlock(e.format) != 0 ||
+            e.size.height < info.size.height ||
+            (!is_upload && !existing.IsSafeGpuCopy())) {
+            return false;
+        }
+        if (!best_id || existing.modification_tick > slot_images[best_id].modification_tick) {
+            best_id = existing_id;
+        }
+        return false;
+    });
+    return best_id;
 }
 
 template <class P>
@@ -4012,23 +5113,433 @@ ImageViewId TextureCache<P>::FindDepthBuffer() {
     if (gpu_addr == 0) {
         return ImageViewId{};
     }
-    const ImageInfo info(regs.zeta, regs.zeta_size, regs.anti_alias_samples_mode);
+    // Target-independent rasterization: the depth buffer keeps the raster sample count while
+    // the color targets use anti_alias_samples_mode.
+    Tegra::Texture::MsaaMode zeta_msaa_mode = regs.anti_alias_samples_mode;
+    if (regs.anti_alias_raster != Tegra::Engines::Maxwell3D::Regs::AntiAliasRaster::Mode1x1) {
+        const auto raster_mode = static_cast<Tegra::Texture::MsaaMode>(regs.anti_alias_raster);
+        bool use_raster = regs.tir_mode == Tegra::Engines::Maxwell3D::Regs::TIRMode::RasterNTargetM;
+        if (!use_raster && regs.anti_alias_samples_mode == Tegra::Texture::MsaaMode::Msaa1x1) {
+            // Clears can be issued before tir_mode is enabled. Only a depth buffer sized for the
+            // raster samples relative to the color target is treated as multisampled, otherwise
+            // it ping-pongs between a 1x and a multisampled image every frame.
+            const auto& rt0 = regs.rt[0];
+            use_raster = rt0.Address() != 0 && rt0.format != Tegra::RenderTargetFormat::NONE &&
+                         regs.zeta_size.width == rt0.width * NumSamplesX(raster_mode) &&
+                         regs.zeta_size.height == rt0.height * NumSamplesY(raster_mode);
+        }
+        if (use_raster) {
+            zeta_msaa_mode = raster_mode;
+        }
+    }
+    const ImageInfo info(regs.zeta, regs.zeta_size, zeta_msaa_mode);
     return FindRenderTargetView(info, gpu_addr);
 }
 
 template <class P>
+ImageId TextureCache<P>::FindSameLayoutRenderTarget(const ImageInfo& info, GPUVAddr gpu_addr) {
+    // The surface clip bounds what the pass can draw (and the framebuffer's render area).
+    const auto& clip = maxwell3d->regs.surface_clip;
+    return FindSameLayoutImage(info, gpu_addr, clip.x + clip.width, clip.y + clip.height,
+                               "render target", true);
+}
+
+template <class P>
+ImageId TextureCache<P>::FindSameLayoutImage(const ImageInfo& info, GPUVAddr gpu_addr,
+                                             u32 write_right, u32 write_bottom,
+                                             const char* writer, bool mip_levels) {
+    if (info.type == ImageType::Linear || info.type == ImageType::Buffer) {
+        return ImageId{};
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return ImageId{};
+    }
+    // Images with the same guest layout are the same guest surface: an image smaller than the
+    // one a write describes can stand in for it while nothing is written outside it, which the
+    // write's own bounds guarantee. Games with dynamic resolution write at a size padded to the
+    // layout and sample the unpadded size.
+    const u32 clip_right = write_right;
+    const u32 clip_bottom = write_bottom;
+    ImageId best_id{};
+    bool best_is_level = false; ///< best_id is a mip chain with the layout at one of its levels
+    const ImageBase* too_small = nullptr; // same layout, but the clip reaches past it
+    ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), [&](ImageId existing_id,
+                                                                        ImageBase& existing) {
+        const ImageInfo& existing_info = existing.info;
+        // With mip_levels, a mip level of a larger image whose layout the write describes exactly
+        // (a render target drawn into one level of a mip chain, at a size padded to the layout,
+        // as dynamic resolution does): the write goes into that level.
+        if (mip_levels && existing.gpu_addr != gpu_addr && existing_info.resources.levels > 1 &&
+            info.resources.levels == 1 && False(existing.flags & ImageFlagBits::Remapped)) {
+            const std::optional<SubresourceBase> base = existing.TryFindBase(gpu_addr);
+            if (!base || base->level == 0 ||
+                !IsSameLayoutAsLevel(existing_info, static_cast<u32>(base->level), info)) {
+                return false;
+            }
+            const Extent3D level_size = MipSize(existing_info.size, static_cast<u32>(base->level));
+            if (level_size.width < clip_right || level_size.height < clip_bottom) {
+                too_small = &existing;
+                return false;
+            }
+            if ((info.rescaleable && !existing_info.rescaleable) ||
+                (info.downscaleable && !existing_info.downscaleable)) {
+                return false;
+            }
+            // Preferred to a separate image of the target's own size at the same address: the
+            // guest samples the level through the mip chain, and drawing into the level directly
+            // leaves no copies between the two.
+            best_id = existing_id;
+            best_is_level = true;
+            return false;
+        }
+        if (best_is_level) {
+            return false;
+        }
+        if (existing.gpu_addr != gpu_addr || True(existing.flags & ImageFlagBits::Remapped) ||
+            existing_info.type != info.type || existing_info.format != info.format ||
+            existing_info.num_samples != info.num_samples || existing_info.block != info.block ||
+            existing_info.tile_width_spacing != info.tile_width_spacing ||
+            existing_info.resources.layers != info.resources.layers ||
+            // The layer stride only places layers after the first (the 2D engine's surfaces,
+            // always one layer, don't set it).
+            (info.resources.layers > 1 && existing_info.layer_stride != info.layer_stride) ||
+            existing_info.size.depth != info.size.depth ||
+            !IsBlockLinearSizeCompatible(existing_info, info, 0, 0, false)) {
+            return false;
+        }
+        if (existing_info.size.width < clip_right || existing_info.size.height < clip_bottom) {
+            if (existing_info.size.width < info.size.width ||
+                existing_info.size.height < info.size.height) {
+                too_small = &existing;
+            }
+            return false;
+        }
+        // An image that can't follow the render target's resolution scaling would make the
+        // other render targets of the pass scale down with it.
+        if ((info.rescaleable && !existing_info.rescaleable) ||
+            (info.downscaleable && !existing_info.downscaleable)) {
+            return false;
+        }
+        // The smallest such image is the one the guest samples, so drawing into it leaves no
+        // copies between the two.
+        if (best_id) {
+            const ImageBase& best = slot_images[best_id];
+            const u64 area = u64{existing_info.size.width} * existing_info.size.height;
+            const u64 best_area = u64{best.info.size.width} * best.info.size.height;
+            if (area > best_area ||
+                (area == best_area && existing.modification_tick <= best.modification_tick)) {
+                return false;
+            }
+        }
+        best_id = existing_id;
+        return false;
+    });
+    if (too_small != nullptr && VideoCore::FrameDiag::Enabled() &&
+        (!best_id || slot_images[best_id].info.size.width > too_small->info.size.width)) {
+        // The write can't use the smaller image of its layout because it may reach past it: the
+        // two then need copies between them (dynamic resolution padding).
+        VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::WideClipTargets);
+        static std::mutex log_mutex;
+        static std::set<std::tuple<std::string, u32, u32, u32, u32, u32, u32>> seen;
+        const std::tuple key{std::string{writer}, static_cast<u32>(info.format), info.size.width,
+                             info.size.height, too_small->info.size.width, clip_right,
+                             clip_bottom};
+        std::scoped_lock lock{log_mutex};
+        if (seen.size() < 64 && seen.insert(key).second) {
+            LOG_INFO(HW_GPU,
+                     "{} {} {}x{} at 0x{:x}: the same-layout {}x{} image can't stand in, the "
+                     "write reaches {}x{}",
+                     writer, info.format, info.size.width, info.size.height, gpu_addr,
+                     too_small->info.size.width, too_small->info.size.height, clip_right,
+                     clip_bottom);
+        }
+    }
+    return best_id;
+}
+
+template <class P>
+ImageId TextureCache<P>::FindSurfaceRenderTarget(const ImageInfo& info, GPUVAddr gpu_addr) {
+    // EDEN_SURFACE_MODEL: one host image per guest surface. A render target of a size that has no
+    // image of its layout draws into the largest image of the same surface (address, format,
+    // single 2D level and layer) that covers what it can write (the surface clip), instead of an
+    // image of its own: games with dynamic resolution change the size every frame. Texel (x, y)
+    // is the same texel in every size, as the copies between sizes have it.
+    const bool enabled = IsSurfaceModelActive();
+    if (!enabled || info.type != ImageType::e2D || info.resources.levels != 1 ||
+        info.resources.layers != 1) {
+        return ImageId{};
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return ImageId{};
+    }
+    const auto& clip = maxwell3d->regs.surface_clip;
+    const u32 clip_right = clip.x + clip.width;
+    const u32 clip_bottom = clip.y + clip.height;
+    ImageId best_id{};
+    ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), [&](ImageId existing_id,
+                                                                        ImageBase& existing) {
+        const ImageInfo& existing_info = existing.info;
+        if (existing.gpu_addr != gpu_addr || True(existing.flags & ImageFlagBits::Remapped) ||
+            True(existing.flags & ImageFlagBits::Sparse) || existing_info.type != ImageType::e2D ||
+            !IsSameSurfaceFormat(existing_info.format, info.format) ||
+            existing_info.num_samples != info.num_samples ||
+            existing_info.resources.levels != 1 || existing_info.resources.layers != 1 ||
+            existing_info.size.width < clip_right || existing_info.size.height < clip_bottom ||
+            // The whole target, not only the clip: it records the target's layout for guest
+            // reads (written_layout), whose copies must fit in it.
+            existing_info.size.width < info.size.width ||
+            existing_info.size.height < info.size.height) {
+            return false;
+        }
+        // Scaling must be able to follow the pass, as for the same-layout stand-in.
+        if ((info.rescaleable && !existing_info.rescaleable) ||
+            (info.downscaleable && !existing_info.downscaleable)) {
+            return false;
+        }
+        // The largest: the other sizes are read from it.
+        if (best_id) {
+            const ImageBase& best = slot_images[best_id];
+            const u64 area = u64{existing_info.size.width} * existing_info.size.height;
+            const u64 best_area = u64{best.info.size.width} * best.info.size.height;
+            if (area < best_area ||
+                (area == best_area && existing.modification_tick <= best.modification_tick)) {
+                return false;
+            }
+        }
+        best_id = existing_id;
+        return false;
+    });
+    return best_id;
+}
+
+template <class P>
+void TextureCache<P>::LogSurfaceTextureDecline(const ImageInfo& info, GPUVAddr gpu_addr) {
+    // Only the cases that matter: a larger image of the same surface (address, format) exists,
+    // and the texture still gets an image of its own. Each kind logged at its 1st, 10th, 100th...
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return;
+    }
+    std::string text;
+    ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), [&](ImageId,
+                                                                        ImageBase& existing) {
+        const ImageInfo& e = existing.info;
+        if (existing.gpu_addr != gpu_addr || !IsSameSurfaceFormat(e.format, info.format) ||
+            e.size.width < info.size.width || e.size.height < info.size.height ||
+            (e.size.width == info.size.width && e.size.height == info.size.height)) {
+            return false;
+        }
+        std::string why;
+        const auto add = [&why](bool failed, const char* name) {
+            if (failed) {
+                why += why.empty() ? name : std::string{","} + name;
+            }
+        };
+        add(!existing.IsSafeGpuCopy(), "not-gpu-written");
+        add(True(existing.flags & ImageFlagBits::Remapped), "remapped");
+        add(True(existing.flags & ImageFlagBits::Sparse), "sparse");
+        add(existing.bcn != nullptr, "bcn");
+        add(e.type != ImageType::e2D || e.resources.levels != 1 || e.resources.layers != 1 ||
+                e.num_samples != 1,
+            "larger-not-single-2d");
+        add(info.type != ImageType::e2D || info.resources.levels != 1 ||
+                info.resources.layers != 1 || info.num_samples != 1,
+            "texture-not-single-2d");
+        text += std::format(" | larger {}x{} (rescaled {}): {}", e.size.width, e.size.height,
+                            True(existing.flags & ImageFlagBits::Rescaled),
+                            why.empty() ? "eligible, view type or levels rejected" : why);
+        return false;
+    });
+    if (text.empty()) {
+        return;
+    }
+    static std::map<std::string, u64> kinds;
+    const std::string key = std::format("{} {}x{}{}", static_cast<u32>(info.format),
+                                        info.size.width, info.size.height, text);
+    const u64 count = ++kinds[key];
+    if (kinds.size() < 512 &&
+        (count == 1 || count == 10 || count == 100 || count == 1000 || count == 10000)) {
+        LOG_INFO(HW_GPU, "Surface model (x{}): texture {} at 0x{:x} gets its own image{}", count,
+                 std::format("{} {}x{}", static_cast<u32>(info.format), info.size.width,
+                             info.size.height),
+                 gpu_addr, text);
+    }
+}
+
+template <class P>
+ImageId TextureCache<P>::FindSurfaceTextureImage(const ImageInfo& info, GPUVAddr gpu_addr) {
+    if (!IsSurfaceShape(info) || info.num_samples != 1) {
+        return ImageId{};
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);
+    if (!cpu_addr) {
+        return ImageId{};
+    }
+    ImageId best_id{};
+    ForEachImageInRegion(*cpu_addr, CalculateGuestSizeInBytes(info), [&](ImageId existing_id,
+                                                                        ImageBase& existing) {
+        const ImageInfo& existing_info = existing.info;
+        // Only GPU-written data the CPU hasn't overwritten since (a surface the GPU produces):
+        // memory reused for a texture the CPU writes keeps its own image and upload.
+        if (!existing.IsSafeGpuCopy() || existing.gpu_addr != gpu_addr ||
+            True(existing.flags & ImageFlagBits::Remapped) ||
+            True(existing.flags & ImageFlagBits::Sparse) || existing.bcn ||
+            existing_info.type != info.type || !IsSurfaceShape(existing_info) ||
+            existing_info.num_samples != 1 ||
+            (info.type == ImageType::e3D && existing_info.size.depth != info.size.depth) ||
+            !IsSameSurfaceFormat(existing_info.format, info.format) ||
+            existing_info.size.width < info.size.width ||
+            existing_info.size.height < info.size.height) {
+            return false;
+        }
+        if (best_id) {
+            const ImageBase& best = slot_images[best_id];
+            const u64 area = u64{existing_info.size.width} * existing_info.size.height;
+            const u64 best_area = u64{best.info.size.width} * best.info.size.height;
+            if (area < best_area ||
+                (area == best_area && existing.modification_tick <= best.modification_tick)) {
+                return false;
+            }
+        }
+        best_id = existing_id;
+        return false;
+    });
+    // Only a larger image: one of the texture's own size is the texture.
+    if (best_id && slot_images[best_id].info.size.width == info.size.width &&
+        slot_images[best_id].info.size.height == info.size.height) {
+        return ImageId{};
+    }
+    return best_id;
+}
+
+template <class P>
+ImageViewId TextureCache<P>::ExactImageView(ImageViewId id) {
+    if (!id || id == NULL_IMAGE_VIEW_ID) {
+        return id;
+    }
+    const std::shared_ptr<const std::pair<ImageInfo, ImageViewInfo>> source =
+        slot_image_views[id].logical_source;
+    if (!source || slot_image_views[id].logical_size == 0) {
+        return id;
+    }
+    const GPUVAddr gpu_addr = slot_image_views[id].gpu_addr;
+    const ImageId image_id = FindOrInsertImage(source->first, gpu_addr);
+    if (!image_id) {
+        return id;
+    }
+    const ImageViewId exact_id = FindOrEmplaceImageView(image_id, source->second);
+    PrepareImageView(exact_id, false, false);
+    return exact_id;
+}
+
+template <class P>
+void TextureCache<P>::DropSurfaceOwnViews(ImageId group_id) {
+    // Texture views decided on a smaller image of the surface (its own image, or a logical view
+    // of a medium one) before this larger one was written by the GPU would read the smaller
+    // image, refreshed by a copy after every draw into this one. Once this one is GPU-written, a
+    // new lookup makes them views of it (CreateImageView): drop them so the texture headers
+    // resolve again.
+    const ImageBase& group = slot_images[group_id];
+    if (!group.IsSafeGpuCopy() || !IsSurfaceShape(group.info)) {
+        return;
+    }
+    const std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(group.gpu_addr);
+    if (!cpu_addr) {
+        return;
+    }
+    boost::container::small_vector<ImageId, 4> smaller;
+    ForEachImageInRegion(*cpu_addr, group.guest_size_bytes, [&](ImageId id, ImageBase& image) {
+        if (id != group_id && image.gpu_addr == group.gpu_addr && IsSameSurface(group, image) &&
+            image.info.size.width <= group.info.size.width &&
+            image.info.size.height <= group.info.size.height) {
+            smaller.push_back(id);
+        }
+        return false;
+    });
+    for (const ImageId id : smaller) {
+        Image& image = slot_images[id];
+        boost::container::small_vector<ImageViewId, 4> dropped;
+        for (size_t i = 0; i < image.image_view_ids.size();) {
+            const ImageViewId view_id = image.image_view_ids[i];
+            if (False(slot_image_views[view_id].flags & ImageViewFlagBits::SurfaceOwn)) {
+                ++i;
+                continue;
+            }
+            dropped.push_back(view_id);
+            image.image_view_ids.erase(image.image_view_ids.begin() + static_cast<ptrdiff_t>(i));
+            image.image_view_infos.erase(image.image_view_infos.begin() +
+                                         static_cast<ptrdiff_t>(i));
+        }
+        if (dropped.empty()) {
+            continue;
+        }
+        for (const ImageViewId view_id : dropped) {
+            std::ranges::replace(render_targets.color_buffer_ids, view_id, ImageViewId{});
+            if (render_targets.depth_buffer_id == view_id) {
+                render_targets.depth_buffer_id = ImageViewId{};
+            }
+        }
+        RemoveImageViewReferences(dropped);
+        RemoveFramebuffers(dropped);
+        ImageNeedsCheck(image);
+        for (const ImageViewId view_id : dropped) {
+            if constexpr (requires { runtime.gpu_table; }) {
+                if (runtime.gpu_table) {
+                    runtime.TableReleaseView(view_id);
+                }
+            }
+            sentenced_image_view.Push(std::move(slot_image_views[view_id]));
+            slot_image_views.erase(view_id);
+        }
+        for (size_t c : active_channel_ids) {
+            channel_storage[c].graphics_image_table.Invalidate();
+            channel_storage[c].compute_image_table.Invalidate();
+        }
+        has_deleted_images = true;
+        static u32 logged = 0;
+        if (VideoCore::FrameDiag::Enabled() && ++logged <= 64) {
+            LOG_INFO(HW_GPU,
+                     "Surface model: {} texture views of {}x{} dropped for the larger {}x{}",
+                     dropped.size(), image.info.size.width, image.info.size.height,
+                     slot_images[group_id].info.size.width,
+                     slot_images[group_id].info.size.height);
+        }
+    }
+}
+
+template <class P>
 ImageViewId TextureCache<P>::FindRenderTargetView(const ImageInfo& info, GPUVAddr gpu_addr) {
-    ImageId image_id{};
-    bool delete_state = has_deleted_images;
-    do {
-        has_deleted_images = false;
-        image_id = FindOrInsertImage(info, gpu_addr);
-        delete_state |= has_deleted_images;
-    } while (has_deleted_images);
-    has_deleted_images = delete_state;
+    // The surface model's largest image first: the surface's other sizes are read from it, so
+    // drawing into another image of this size would only add copies into it.
+    ImageId image_id = FindSurfaceRenderTarget(info, gpu_addr);
+    if (image_id && slot_images[image_id].info.size.width == info.size.width &&
+        slot_images[image_id].info.size.height == info.size.height) {
+        image_id = ImageId{}; // the target's own size: the usual lookup finds it
+    }
+    if (image_id) {
+        // Written in this size's layout: guest reads of the memory get that layout.
+        slot_images[image_id].written_layout = info;
+    } else if ((image_id = FindSameLayoutRenderTarget(info, gpu_addr))) {
+        // Written in its own layout (the same-layout stand-ins have it too).
+        slot_images[image_id].written_layout.reset();
+    }
+    if (!image_id) {
+        bool delete_state = has_deleted_images;
+        do {
+            has_deleted_images = false;
+            image_id = FindOrInsertImage(info, gpu_addr);
+            delete_state |= has_deleted_images;
+        } while (has_deleted_images);
+        has_deleted_images = delete_state;
+    }
     if (!image_id) {
         return NULL_IMAGE_VIEW_ID;
     }
+    // Drawn into, whatever the target's size: texture views decided on smaller images of the
+    // surface become views of this one.
+    DropSurfaceOwnViews(image_id);
     Image& image = slot_images[image_id];
     const ImageViewType view_type = RenderTargetImageViewType(info);
     SubresourceBase base;
@@ -4359,14 +5870,9 @@ template <class P>
 void TextureCache<P>::TrackImage(ImageBase& image, ImageId image_id) {
     ASSERT(False(image.flags & ImageFlagBits::Tracked));
     image.flags |= ImageFlagBits::Tracked;
-    if (KleddWatch* watch = KleddFindWatch(image_id)) {
-        // eden-kledd: protect the groups that are not protected yet (page counts stay balanced)
-        KleddTrackGroups(image_id, image, *watch, true);
-        return;
-    }
     if (False(image.flags & ImageFlagBits::Sparse)) {
         if (image.cpu_addr < ~(1ULL << 40)) {
-            device_memory.UpdatePagesCachedCount(image.cpu_addr, image.guest_size_bytes, 1);
+            device_memory.UpdatePagesCachedCount(image.cpu_addr, image.texels_extent_bytes, 1);
         }
         return;
     }
@@ -4389,18 +5895,70 @@ void TextureCache<P>::TrackImage(ImageBase& image, ImageId image_id) {
 }
 
 template <class P>
+void TextureCache<P>::ReleaseWrittenPages(ImageBase& image, DAddr begin, DAddr end) {
+    auto& pages = image.released_pages;
+    DAddr run_begin = 0;
+    size_t run_size = 0;
+    const auto flush = [&] {
+        if (run_size != 0) {
+            device_memory.UpdatePagesCachedCount(run_begin, run_size, -1);
+            run_size = 0;
+        }
+    };
+    for (DAddr page = Common::AlignDown(begin, Core::DEVICE_PAGESIZE); page < end;
+         page += Core::DEVICE_PAGESIZE) {
+        const auto it = std::ranges::lower_bound(pages, page);
+        if (it != pages.end() && *it == page) {
+            flush();
+            continue;
+        }
+        pages.insert(it, page);
+        if (run_size == 0) {
+            run_begin = page;
+        } else if (run_begin + run_size != page) {
+            flush();
+            run_begin = page;
+        }
+        run_size += Core::DEVICE_PAGESIZE;
+    }
+    flush();
+}
+
+template <class P>
+void TextureCache<P>::MarkCpuClean(ImageBase& image, ImageId image_id) {
+    image.flags &= ~ImageFlagBits::CpuModified;
+    // Writes from now on must be seen again, including to the pages whose trapping was turned off
+    // after the first write (ReleaseWrittenPages).
+    if (!image.released_pages.empty()) {
+        RestoreReleasedPages(image);
+    }
+    if (False(image.flags & ImageFlagBits::Tracked)) {
+        TrackImage(image, image_id);
+    }
+}
+
+template <class P>
+void TextureCache<P>::RestoreReleasedPages(ImageBase& image) {
+    auto& pages = image.released_pages;
+    for (size_t i = 0; i < pages.size();) {
+        size_t j = i + 1;
+        while (j < pages.size() && pages[j] == pages[j - 1] + Core::DEVICE_PAGESIZE) {
+            ++j;
+        }
+        device_memory.UpdatePagesCachedCount(pages[i], (j - i) * Core::DEVICE_PAGESIZE, 1);
+        i = j;
+    }
+    pages.clear();
+}
+
+template <class P>
 void TextureCache<P>::UntrackImage(ImageBase& image, ImageId image_id) {
     ASSERT(True(image.flags & ImageFlagBits::Tracked));
+    RestoreReleasedPages(image);
     image.flags &= ~ImageFlagBits::Tracked;
-    if (KleddWatch* watch = KleddFindWatch(image_id)) {
-        // eden-kledd: writes are no longer observed, so the next upload must be a full one
-        KleddTrackGroups(image_id, image, *watch, false);
-        watch->complete = false;
-        return;
-    }
     if (False(image.flags & ImageFlagBits::Sparse)) {
         if (image.cpu_addr < ~(1ULL << 40)) {
-            device_memory.UpdatePagesCachedCount(image.cpu_addr, image.guest_size_bytes, -1);
+            device_memory.UpdatePagesCachedCount(image.cpu_addr, image.texels_extent_bytes, -1);
         }
         return;
     }
@@ -4417,48 +5975,12 @@ void TextureCache<P>::UntrackImage(ImageBase& image, ImageId image_id) {
 }
 
 template <class P>
-void TextureCache<P>::CancelPendingUnswizzle(ImageId image_id) {
-    ImageBase& image = slot_images[image_id];
-    if (False(image.flags & ImageFlagBits::IsDecoding)) {
-        return;
-    }
-    const bool has_cpu_job_in_flight =
-        std::ranges::any_of(unswizzle_queue, [image_id](const PendingUnswizzle& task) {
-            return task.image_id == image_id && task.cpu_job_in_flight;
-        });
-    if (has_cpu_job_in_flight) {
-        texture_unswizzle_worker.WaitForRequests();
-    }
-    for (auto& task : unswizzle_queue) {
-        if (task.image_id == image_id && !task.delta_mask.empty()) {
-            // eden-kledd: the groups this delta task carried are no longer marked dirty
-            if (KleddWatch* watch = KleddFindWatch(image_id)) {
-                watch->complete = false;
-            }
-        }
-        if (task.image_id == image_id && task.initialized) {
-            runtime.FreeDeferredStagingBuffer(task.staging_buffer);
-            ReleaseCpuChunk(task);
-        }
-    }
-    unswizzle_queue.erase(
-        std::remove_if(unswizzle_queue.begin(), unswizzle_queue.end(),
-                        [image_id](const PendingUnswizzle& task) {
-                            return task.image_id == image_id;
-                        }),
-        unswizzle_queue.end());
-}
-
-template <class P>
 void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
-    Common::Kledd::GetFrameStats().images_deleted.fetch_add(1, std::memory_order_relaxed);
-    kledd_watches.erase(image_id);
     ImageBase& image = slot_images[image_id];
-    CancelPendingUnswizzle(image_id);
-    std::erase_if(async_decodes, [image_id](const std::unique_ptr<AsyncDecodeContext>& ctx) {
-        return ctx->image_id == image_id;
-    });
-    image.flags &= ~ImageFlagBits::IsDecoding;
+    std::erase(uncompress_pending, image_id);
+    if (image_id.index < image_serials.size()) {
+        image_serials[image_id.index] = 0;
+    }
     if (image.HasScaled()) {
         total_used_memory -= GetScaledImageSizeBytes(image);
     }
@@ -4517,7 +6039,15 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         ASSERT_MSG(num_removed_overlaps == 1, "Invalid number of removed overlapps: {}",
                    num_removed_overlaps);
     }
+    // Texture headers that resolved to its views are resolved again before a draw reads them
+    // (the GPU texture table must not keep the views' slots).
+    ImageNeedsCheck(image);
     for (const ImageViewId image_view_id : image_view_ids) {
+        if constexpr (requires { runtime.gpu_table; }) {
+            if (runtime.gpu_table) {
+                runtime.TableReleaseView(image_view_id);
+            }
+        }
         if (!immediate_delete) {
             sentenced_image_view.Push(std::move(slot_image_views[image_view_id]));
         }
@@ -4537,6 +6067,8 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         channel_info.graphics_image_table.Invalidate();
         channel_info.compute_image_table.Invalidate();
     }
+    table_diag.table_invalidations += table_diag.enabled;
+    table_diag.images_deleted += table_diag.enabled;
     has_deleted_images = true;
 }
 
@@ -4578,8 +6110,31 @@ void TextureCache<P>::RemoveFramebuffers(std::span<const ImageViewId> removed_vi
 
 template <class P>
 void TextureCache<P>::MarkModification(ImageBase& image) noexcept {
+    static constexpr std::array<const char*, 6> WriteSourceNames{
+        "GPU write", "render target", "blit", "buffer copy", "DMA upload", "shader store"};
+    NoteWriteRecorded(image, WriteSourceNames[static_cast<size_t>(write_source)]);
+    if constexpr (requires { runtime.NoteDepthStencilWrite(); }) {
+        // Writes other than drawing (copies, blits, uploads) into a depth-stencil image outdate
+        // its snapshots too; drawing is counted per draw by the rasterizer.
+        if (write_source != WriteSource::RenderTarget &&
+            VideoCore::Surface::GetFormatType(image.info.format) !=
+                VideoCore::Surface::SurfaceType::ColorTexture) {
+            runtime.NoteDepthStencilWrite();
+        }
+    }
+    image.last_write_source = static_cast<u8>(write_source);
+    if (table_diag.enabled && !image.aliased_images.empty()) {
+        ++table_diag.aliased_writes[(std::min)(static_cast<size_t>(write_source), size_t{5})];
+        table_diag.aliased_written.insert(&image);
+        for (const AliasedImage& aliased : image.aliased_images) {
+            table_diag.pending_alias_invalidation.insert(&slot_images[aliased.id]);
+            table_diag.pending_alias_rt_change.insert(&slot_images[aliased.id]);
+        }
+    }
     image.flags |= ImageFlagBits::GpuModified;
     image.modification_tick = ++modification_tick;
+    image.alias_synced = false;
+    AliasesNeedCheck(image);
 }
 
 template <class P>
@@ -4598,8 +6153,36 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
             any_modified |= True(aliased_image.flags & ImageFlagBits::GpuModified);
         }
     }
+    table_diag.alias_syncs_run += table_diag.enabled;
     if (aliased_images.empty()) {
         return;
+    }
+    if (table_diag.enabled) {
+        ++table_diag.alias_syncs_copying;
+        table_diag.alias_copies += aliased_images.size();
+        static constexpr std::array<const char*, 6> writers{"?", "render target", "blit",
+                                                            "buffer copy", "DMA", "shader store"};
+        for (const AliasedImage* const aliased : aliased_images) {
+            const ImageBase& source = slot_images[aliased->id];
+            const bool same_kind = source.info.format == image.info.format &&
+                                   source.info.type == image.info.type &&
+                                   source.info.block == image.info.block &&
+                                   source.info.resources.levels == image.info.resources.levels &&
+                                   source.info.resources.layers == image.info.resources.layers;
+            const std::string key = std::format(
+                "{} {}x{}x{} L{}x{} <- {} {}x{}x{} L{}x{} ({}{}, by {})", image.info.format,
+                image.info.size.width, image.info.size.height, image.info.size.depth,
+                image.info.resources.levels, image.info.resources.layers, source.info.format,
+                source.info.size.width, source.info.size.height, source.info.size.depth,
+                source.info.resources.levels, source.info.resources.layers,
+                source.gpu_addr == image.gpu_addr ? "same address" : "offset",
+                same_kind ? ", same format and layout: size only" : "",
+                writers[(std::min)(size_t{source.last_write_source}, writers.size() - 1)]);
+            if (table_diag.alias_copy_kinds.size() < 4096 ||
+                table_diag.alias_copy_kinds.contains(key)) {
+                ++table_diag.alias_copy_kinds[key];
+            }
+        }
     }
     const bool can_rescale = ImageCanRescale(image);
     if (any_rescaled) {
@@ -4609,7 +6192,9 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
             ScaleDown(image);
         }
     }
+    image.alias_synced = most_recent_tick != image.modification_tick || image.alias_synced;
     image.modification_tick = most_recent_tick;
+    AliasesNeedCheck(image);
     if (any_modified) {
         image.flags |= ImageFlagBits::GpuModified;
     }
@@ -4618,6 +6203,40 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
         const ImageBase& rhs_image = slot_images[rhs->id];
         return lhs_image.modification_tick < rhs_image.modification_tick;
     });
+    if (VideoCore::FrameDiag::Enabled()) {
+        for (const AliasedImage* const aliased : aliased_images) {
+            const ImageBase& source = slot_images[aliased->id];
+            if (source.gpu_addr != image.gpu_addr ||
+                source.info.size.width == image.info.size.width) {
+                continue;
+            }
+            static constexpr std::array source_names{"unknown", "render target", "2D blit",
+                                                     "buffer copy", "DMA upload", "shader store"};
+            static std::mutex log_mutex;
+            static std::set<std::tuple<u32, u32, u32, u8>> seen;
+            const std::tuple key{static_cast<u32>(image.info.format), source.info.size.width,
+                                 image.info.size.width, source.last_write_source};
+            std::scoped_lock lock{log_mutex};
+            if (seen.size() < 64 && seen.insert(key).second) {
+                LOG_INFO(HW_GPU, "Alias copy {} {}x{} -> {}x{} at 0x{:x}: the source was last "
+                                 "written by {}",
+                         image.info.format, source.info.size.width, source.info.size.height,
+                         image.info.size.width, image.info.size.height, image.gpu_addr,
+                         source_names[(std::min)(size_t{source.last_write_source},
+                                                 source_names.size() - 1)]);
+            }
+        }
+    }
+    // Copies run oldest first, so one that covers the whole image makes the ones before it
+    // invisible: they are skipped (games with dynamic resolution leave an image per size, and a
+    // new size would otherwise copy from every one of them).
+    for (size_t i = aliased_images.size(); i-- > 1;) {
+        if (AliasCopyCovers(image, *aliased_images[i])) {
+            VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::AliasCopiesSkipped, i);
+            aliased_images.erase(aliased_images.begin(), aliased_images.begin() + static_cast<std::ptrdiff_t>(i));
+            break;
+        }
+    }
     const auto& resolution = Settings::values.resolution_info;
     for (const AliasedImage* const aliased : aliased_images) {
         if (!resolution.active || !any_rescaled) {
@@ -4636,18 +6255,19 @@ void TextureCache<P>::SynchronizeAliases(ImageId image_id) {
 }
 
 template <class P>
-void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool invalidate) {
+void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool invalidate,
+                                   std::source_location location) {
+    prepare_line = location.line();
     Image& image = slot_images[image_id];
-    runtime.SynchronizePendingGpuWrite(image);
     if (invalidate) {
-        image.flags &= ~(ImageFlagBits::CpuModified | ImageFlagBits::GpuModified);
+        image.flags &= ~ImageFlagBits::GpuModified;
         image.partial_refresh = false;
         image.partial_ranges.clear();
-        if (False(image.flags & ImageFlagBits::Tracked)) {
-            TrackImage(image, image_id);
-        }
+        MarkCpuClean(image, image_id);
     } else {
-        RefreshContents(image, image_id);
+        const std::vector<TexelRect> covered =
+            image.aliased_images.empty() ? std::vector<TexelRect>{} : AliasCopyRects(image);
+        RefreshContents(image, image_id, covered);
         if (!image.aliased_images.empty()) {
             SynchronizeAliases(image_id);
         }
@@ -4657,11 +6277,12 @@ void TextureCache<P>::PrepareImage(ImageId image_id, bool is_modification, bool 
     }
     lru_cache.Touch(image.lru_index, frame_tick);
     image.last_use_tick = frame_tick;
+    image.used_by_commands = true;
 }
 
 template <class P>
 void TextureCache<P>::PrepareImageView(ImageViewId image_view_id, bool is_modification,
-                                       bool invalidate) {
+                                       bool invalidate, std::source_location location) {
     if (!image_view_id) {
         return;
     }
@@ -4669,13 +6290,166 @@ void TextureCache<P>::PrepareImageView(ImageViewId image_view_id, bool is_modifi
     if (image_view.IsBuffer()) {
         return;
     }
-    PrepareImage(image_view.image_id, is_modification, invalidate);
+    const ImageId image_id = image_view.image_id;
+    PrepareImage(image_id, is_modification, invalidate, location);
+    Image& image = slot_images[image_id];
+    if (image.bcn_fill_failed && image.bcn_fill_failed->load(std::memory_order_acquire)) {
+        image.bcn_replace = true; // Its BCn data couldn't be read (it holds zeros).
+        ImageNeedsCheck(image);
+    }
+    if (image.bcn_replace) {
+        // Its guest data is (a BCn image) no longer or (an ASTC image) now the texture the BCn
+        // cache holds: drop it. Deleting invalidates the descriptor tables, and the callers
+        // resolve their views again (has_deleted_images), which makes the right image.
+        if (True(image.flags & ImageFlagBits::Tracked)) {
+            UntrackImage(image, image_id);
+        }
+        UnregisterImage(image_id);
+        DeleteImage(image_id);
+    }
+}
+
+template <class P>
+void TextureCache<P>::ReportImageCopy(const Image& dst, const Image& src,
+                                      std::span<const ImageCopy> copies) {
+    const u32 block_w = VideoCore::Surface::DefaultBlockWidth(dst.info.format);
+    const u32 block_h = VideoCore::Surface::DefaultBlockHeight(dst.info.format);
+    u64 bytes = 0;
+    for (const ImageCopy& copy : copies) {
+        bytes += u64{Common::DivCeil(copy.extent.width, block_w)} *
+                 Common::DivCeil(copy.extent.height, block_h) * copy.extent.depth *
+                 copy.dst_subresource.num_layers *
+                 VideoCore::Surface::BytesPerBlock(dst.info.format);
+    }
+    VideoCore::FrameDiag::Add(VideoCore::FrameDiag::Counter::AliasCopyBytes, bytes);
+    // Logs each kind of copy (formats and sizes) the first time it is seen.
+    static std::mutex copy_kinds_mutex;
+    static std::unordered_map<u64, u32> copy_kinds;
+    const ImageCopy& first = copies.front();
+    const u64 key = (u64{static_cast<u32>(src.info.format)} << 56) ^
+                    (u64{static_cast<u32>(dst.info.format)} << 48) ^
+                    (u64{first.extent.width} << 32) ^ (u64{first.extent.height} << 16) ^
+                    copies.size();
+    std::scoped_lock lock{copy_kinds_mutex};
+    if (VideoCore::FrameDiag::Enabled() && src.gpu_addr == dst.gpu_addr &&
+        IsSameSurfaceFormat(src.info.format, dst.info.format) &&
+        src.info.size.width >= dst.info.size.width &&
+        src.info.size.height >= dst.info.size.height && IsSameSurface(src, dst)) {
+        // A smaller image of a surface refreshed from its larger one: who still reads it.
+        static std::map<std::string, u64> refreshes;
+        std::string views;
+        for (const ImageViewId id : dst.image_view_ids) {
+            const ImageViewBase& view = slot_image_views[id];
+            views += std::format(" [type {} {}x{} {}{}]", static_cast<u32>(view.type),
+                                 view.size.width, view.size.height,
+                                 True(view.flags & ImageViewFlagBits::SurfaceOwn)
+                                     ? "texture path"
+                                     : "other path",
+                                 view.logical_source ? ", logical source" : "");
+        }
+        const std::string refresh_key = std::format("{} {}x{} <- {}x{}:{}",
+                                                    static_cast<u32>(dst.info.format),
+                                                    dst.info.size.width, dst.info.size.height,
+                                                    src.info.size.width, src.info.size.height,
+                                                    views);
+        const u64 count = ++refreshes[refresh_key];
+        if (refreshes.size() < 512 &&
+            (count == 1 || count == 10 || count == 100 || count == 1000 || count == 10000)) {
+            LOG_INFO(HW_GPU, "Surface model (x{}): smaller image refreshed from its larger one: "
+                             "{} (prepare at line {})",
+                     count, refresh_key, prepare_line);
+        }
+    }
+    if (VideoCore::FrameDiag::Enabled()) {
+        // Copy volume by pair of images (formats and sizes), the largest logged every second.
+        struct PairVolume {
+            u64 bytes = 0;
+            u64 count = 0;
+            std::string name;
+        };
+        static std::unordered_map<u64, PairVolume> volumes;
+        static auto last_report = std::chrono::steady_clock::now();
+        const u64 pair_key = (u64{static_cast<u32>(src.info.format)} << 56) ^
+                             (u64{static_cast<u32>(dst.info.format)} << 48) ^
+                             (u64{src.info.size.width} << 36) ^
+                             (u64{src.info.size.height} << 24) ^
+                             (u64{dst.info.size.width} << 12) ^ dst.info.size.height ^
+                             (u64{prepare_line} << 40) ^ (u64{src.info.num_samples} << 52) ^
+                             (u64{dst.info.num_samples} << 60);
+        PairVolume& volume = volumes[pair_key];
+        if (volume.name.empty()) {
+            volume.name = std::format("{} {}x{}{} -> {} {}x{}{} (prepare at line {})",
+                                      static_cast<u32>(src.info.format), src.info.size.width,
+                                      src.info.size.height,
+                                      src.info.num_samples > 1
+                                          ? std::format(" {}x MSAA", src.info.num_samples)
+                                          : std::string{},
+                                      static_cast<u32>(dst.info.format), dst.info.size.width,
+                                      dst.info.size.height,
+                                      dst.info.num_samples > 1
+                                          ? std::format(" {}x MSAA", dst.info.num_samples)
+                                          : std::string{},
+                                      prepare_line);
+        }
+        volume.bytes += bytes;
+        ++volume.count;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last_report >= std::chrono::seconds{1}) {
+            last_report = now;
+            std::vector<const PairVolume*> sorted;
+            u64 total = 0;
+            for (const auto& [k, v] : volumes) {
+                sorted.push_back(&v);
+                total += v.bytes;
+            }
+            std::ranges::sort(sorted, [](const PairVolume* a, const PairVolume* b) {
+                return a->bytes > b->bytes;
+            });
+            const bool any_msaa = std::ranges::any_of(sorted, [](const PairVolume* v) {
+                return v->name.find("MSAA") != std::string::npos;
+            });
+            if (total >= 64ULL << 20 || any_msaa) {
+                std::string text;
+                for (size_t i = 0; i < std::min<size_t>(sorted.size(), 6); ++i) {
+                    text += std::format(" | {}: {} MiB x{}", sorted[i]->name,
+                                        sorted[i]->bytes >> 20, sorted[i]->count);
+                }
+                LOG_INFO(HW_GPU, "Image copies last second: {} MiB{}", total >> 20, text);
+            }
+            volumes.clear();
+        }
+    }
+    if (copy_kinds.size() < 256 && copy_kinds.emplace(key, 0).second) {
+        LOG_INFO(HW_GPU,
+                 "Image copy kind: {} {}x{} (gpu 0x{:x}) -> {} {}x{} (gpu 0x{:x}), {} regions, "
+                 "first {}x{}x{} layers {}, {} KiB, rescaled {}",
+                 src.info.format, src.info.size.width, src.info.size.height, src.gpu_addr,
+                 dst.info.format, dst.info.size.width, dst.info.size.height, dst.gpu_addr,
+                 copies.size(), first.extent.width, first.extent.height, first.extent.depth,
+                 first.dst_subresource.num_layers, bytes / 1024,
+                 True(src.flags & ImageFlagBits::Rescaled));
+    }
 }
 
 template <class P>
 void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<ImageCopy> copies) {
     Image& dst = slot_images[dst_id];
     Image& src = slot_images[src_id];
+    NoteWriteRecorded(dst, "image copy (alias sync)");
+    if (dst.bcn) {
+        // It can't take the guest's data: replaced by the guest's own image on its next use
+        // (PrepareImageView), which takes its aliases' copies then.
+        dst.bcn_replace = true;
+        ImageNeedsCheck(dst);
+        return;
+    }
+    if (src.bcn) {
+        dst.used_by_commands = true;
+        CopyFromGuestImage(dst, src, copies);
+        return;
+    }
+    dst.used_by_commands = true;
+    src.used_by_commands = true;
     const bool is_rescaled = True(src.flags & ImageFlagBits::Rescaled);
     if (is_rescaled) {
         ASSERT(True(dst.flags & ImageFlagBits::Rescaled));
@@ -4691,6 +6465,9 @@ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<Imag
                 copy.extent.height = resolution.ScaleUp(copy.extent.height);
             }
         }
+    }
+    if (VideoCore::FrameDiag::Enabled()) {
+        ReportImageCopy(dst, src, copies);
     }
     const auto dst_format_type = GetFormatType(dst.info.format);
     const auto src_format_type = GetFormatType(src.info.format);
@@ -4767,7 +6544,10 @@ void TextureCache<P>::BindRenderTarget(ImageViewId* old_id, ImageViewId new_id) 
     }
     if (new_id) {
         const ImageViewBase& old_view = slot_image_views[new_id];
-        if (True(old_view.flags & ImageViewFlagBits::PreemtiveDownload)) {
+        // Depth-stencil images that download apart are read back when the guest reads them
+        // (DownloadDepthStencil), not by the asynchronous image flush (which overlaps them).
+        if (True(old_view.flags & ImageViewFlagBits::PreemtiveDownload) &&
+            !slot_images[old_view.image_id].CanSplitDepthStencil()) {
             const PendingDownload new_download{true, 0, old_view.image_id};
             uncommitted_downloads.emplace_back(new_download);
         }
@@ -4804,26 +6584,61 @@ std::pair<FramebufferId, ImageViewId> TextureCache<P>::RenderTargetFromImage(
 }
 
 template <class P>
-bool TextureCache<P>::IsFullClear(ImageViewId id) {
+bool TextureCache<P>::ClearOverwrites(ImageViewId id, std::optional<size_t> color_index) {
     if (!id) {
         return true;
     }
     const ImageViewBase& image_view = slot_image_views[id];
     const ImageBase& image = slot_images[image_view.image_id];
-    const Extent3D size = image_view.size;
     const auto& regs = maxwell3d->regs;
-    const auto& scissor = regs.scissor_test[0];
-    if (image.info.resources.levels > 1 || image.info.resources.layers > 1) {
-        // Images with multiple resources can't be cleared in a single call
+    const auto& clear = regs.clear_surface;
+    // A clear writes one level of one layer.
+    if (image.info.resources.levels > 1 || image.info.resources.layers > 1 || clear.layer != 0) {
         return false;
     }
-    if (regs.clear_control.use_scissor == 0) {
-        // If scissor testing is disabled, the clear is always full
-        return true;
+    // Every channel, of this target: a clear writes the render target it names (and the
+    // depth-stencil target for its depth and stencil parts), only the channels it selects.
+    if (color_index) {
+        if (clear.RT != *color_index || !clear.R || !clear.G || !clear.B || !clear.A) {
+            return false;
+        }
+    } else {
+        const auto type = VideoCore::Surface::GetFormatType(image.info.format);
+        const bool has_depth = type == VideoCore::Surface::SurfaceType::Depth ||
+                               type == VideoCore::Surface::SurfaceType::DepthStencil;
+        const bool has_stencil = type == VideoCore::Surface::SurfaceType::Stencil ||
+                                 type == VideoCore::Surface::SurfaceType::DepthStencil;
+        if ((has_depth && !clear.Z) ||
+            (has_stencil && (!clear.S || (regs.stencil_front_mask & 0xFF) != 0xFF))) {
+            return false;
+        }
     }
-    // Make sure the clear covers all texels in the subresource
-    return scissor.min_x == 0 && scissor.min_y == 0 && scissor.max_x >= size.width &&
-           scissor.max_y >= size.height;
+    // Every texel: the cleared area is the render area (the surface clip and every bound target,
+    // the smallest of them) cut by the scissor if the clear uses it.
+    const u32 width = image.info.size.width;
+    const u32 height = image.info.size.height;
+    if (regs.surface_clip.width < width || regs.surface_clip.height < height) {
+        return false;
+    }
+    const auto covers = [&](ImageViewId target) {
+        if (!target) {
+            return true;
+        }
+        const ImageViewBase& view = slot_image_views[target];
+        return view.size.width >= width && view.size.height >= height;
+    };
+    if (!std::ranges::all_of(render_targets.color_buffer_ids, covers) ||
+        !covers(render_targets.depth_buffer_id)) {
+        return false;
+    }
+    if (regs.clear_control.use_scissor != 0) {
+        const auto& scissor = regs.scissor_test[0];
+        if (scissor.min_x != 0 || scissor.min_y != 0 || scissor.max_x < width ||
+            scissor.max_y < height) {
+            return false;
+        }
+    }
+    return true;
 }
 
 template <class P>

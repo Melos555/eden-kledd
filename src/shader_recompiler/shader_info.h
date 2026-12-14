@@ -38,6 +38,18 @@ enum class TextureType : u32 {
 };
 constexpr u32 NUM_TEXTURE_TYPES = 9;
 
+/// GPU texture table: one sampled image array per kind (texture type other than Buffer x
+/// integer x depth x multisample), bindings 0..NUM_TEXTURE_TABLE_KINDS-1 of its set, then the
+/// sampler array and the slot map.
+constexpr u32 NUM_TEXTURE_TABLE_DIMENSIONS = NUM_TEXTURE_TYPES - 1;
+constexpr u32 NUM_TEXTURE_TABLE_KINDS = NUM_TEXTURE_TABLE_DIMENSIONS * 8;
+constexpr u32 TEXTURE_TABLE_SAMPLER_BINDING = NUM_TEXTURE_TABLE_KINDS;
+constexpr u32 TEXTURE_TABLE_MAP_BINDING = NUM_TEXTURE_TABLE_KINDS + 1;
+
+/// Constant buffer index marking a texture handle that the shader receives as a vertex attribute
+/// instead of reading it from a constant buffer. The host supplies the handle of each draw run.
+constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX = 0xFFFF;
+
 enum class TexturePixelFormat {
     A8B8G8R8_UNORM,
     A8B8G8R8_SNORM,
@@ -185,7 +197,9 @@ struct TextureBufferDescriptor {
     u32 secondary_cbuf_offset;
     u32 secondary_shift_left;
     u32 count;
-    u32 stride; ///< Bytes between the handles of an array
+    u32 stride; ///< Bytes between the handles of consecutive elements
+    u32 mask = 0xffffffff;
+    u32 secondary_mask = 0xffffffff;
 
     auto operator<=>(const TextureBufferDescriptor&) const = default;
 };
@@ -199,7 +213,7 @@ struct ImageBufferDescriptor {
     u32 cbuf_index;
     u32 cbuf_offset;
     u32 count;
-    u32 stride; ///< Bytes between the handles of an array
+    u32 stride; ///< Bytes between the handles of consecutive elements
 
     auto operator<=>(const ImageBufferDescriptor&) const = default;
 };
@@ -218,11 +232,43 @@ struct TextureDescriptor {
     u32 secondary_cbuf_offset;
     u32 secondary_shift_left;
     u32 count;
-    u32 stride; ///< Bytes between the handles of an array
+    u32 stride; ///< Bytes between the handles of consecutive elements
+    /// The handle offset is moved by a constant buffer value read when drawing
+    bool has_index_cbuf;
+    u32 index_cbuf_index;
+    u32 index_cbuf_offset;
+    u32 index_shift;
+    u32 mask = 0xffffffff;
+    u32 secondary_mask = 0xffffffff;
+    /// An array read through the GPU texture table (Profile::gpu_texture_table): the shader reads
+    /// its handles and indexes the table; it takes no binding of the draw's descriptor set.
+    bool gpu_table = false;
+    /// A dynamically indexed array's size by its handles alone (those that fit in a constant
+    /// buffer from its offset), without the device's descriptor limits: its size when it is read
+    /// through the GPU texture table, whose limits are the update-after-bind ones. `count` is the
+    /// size within the descriptor limits, for an array of descriptors.
+    u32 table_count = 0;
 
     auto operator<=>(const TextureDescriptor&) const = default;
 };
 using TextureDescriptors = boost::container::small_vector<TextureDescriptor, 12>;
+
+/// The GPU texture table image array a texture descriptor reads (not for texture buffers).
+[[nodiscard]] constexpr u32 TextureTableKind(TextureType type, bool is_integer, bool is_depth,
+                                             bool is_multisample) {
+    const u32 raw = static_cast<u32>(type);
+    const u32 dimension = raw > static_cast<u32>(TextureType::Buffer) ? raw - 1 : raw;
+    const u32 variant = (is_integer ? 1U : 0U) | (is_depth ? 2U : 0U) | (is_multisample ? 4U : 0U);
+    return dimension + NUM_TEXTURE_TABLE_DIMENSIONS * variant;
+}
+[[nodiscard]] constexpr u32 TextureTableKind(const TextureDescriptor& desc) {
+    return TextureTableKind(desc.type, desc.is_integer, desc.is_depth, desc.is_multisample);
+}
+
+/// Descriptors a texture descriptor takes in the draw's descriptor set.
+[[nodiscard]] constexpr u32 SetCount(const TextureDescriptor& desc) {
+    return desc.gpu_table ? 0 : desc.count;
+}
 
 struct ImageDescriptor {
     TextureType type;
@@ -233,7 +279,7 @@ struct ImageDescriptor {
     u32 cbuf_index;
     u32 cbuf_offset;
     u32 count;
-    u32 stride; ///< Bytes between the handles of an array
+    u32 stride; ///< Bytes between the handles of consecutive elements
 
     auto operator<=>(const ImageDescriptor&) const = default;
 };
@@ -316,6 +362,10 @@ struct Info {
     bool uses_rescaling_uniform{};
     bool uses_cbuf_indirect{};
     bool uses_render_area{};
+    /// EDEN_READ_FEEDBACK: reads through texture arrays store 1 to their element's slot in a
+    /// storage buffer bound after the images (ReadFeedbackSlots), so the CPU learns which
+    /// elements were actually read.
+    bool uses_read_feedback{};
 
     IR::Type used_constant_buffer_types{};
     IR::Type used_storage_buffer_types{};
@@ -347,6 +397,15 @@ u32 NumDescriptors(const Descriptors& descriptors) {
         num += desc.count;
     }
     return num;
+}
+
+/// Read feedback slots: one per element of each texture array (count > 1), in descriptor order.
+[[nodiscard]] inline u32 ReadFeedbackSlots(const Info& info) {
+    u32 slots{};
+    for (const TextureDescriptor& desc : info.texture_descriptors) {
+        slots += desc.count > 1 ? desc.count : 0;
+    }
+    return slots;
 }
 
 } // namespace Shader

@@ -5,6 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <string_view>
+#include <fstream>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -12,8 +15,9 @@
 #include <string>
 #include <vector>
 
-#include <fmt/ranges.h>
+#include <format>
 
+#include "core/arm/dynarmic/jit_warmup.h"
 #include "common/logging.h"
 #include <ranges>
 #include "common/scope_exit.h"
@@ -28,6 +32,8 @@
 #include "video_core/post_processing/fx_chain.h"
 #endif
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
+#include "video_core/lookahead_diag.h"
+#include "video_core/frame_diag.h"
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -41,6 +47,8 @@
 #include "video_core/vulkan_common/vulkan_memory_allocator.h"
 #include "video_core/vulkan_common/vulkan_surface.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
+#include "video_core/host1x/vic_diag.h"
+#include "video_core/host1x/vulkan_video_device.h"
 #ifdef __ANDROID__
 #include <jni.h>
 #endif
@@ -78,7 +86,7 @@ constexpr VkExtent3D CaptureImageExtent{
 constexpr VkFormat CaptureFormat = VK_FORMAT_A8B8G8R8_UNORM_PACK32;
 
 std::string GetReadableVersion(u32 version) {
-    return fmt::format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
+    return std::format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
                        VK_VERSION_PATCH(version));
 }
 
@@ -92,19 +100,28 @@ std::string GetDriverVersion(const Device& device) {
         const u32 minor = (version >> 14) & 0x0ff;
         const u32 secondary = (version >> 6) & 0x0ff;
         const u32 tertiary = version & 0x003f;
-        return fmt::format("{}.{}.{}.{}", major, minor, secondary, tertiary);
+        return std::format("{}.{}.{}.{}", major, minor, secondary, tertiary);
     }
     if (device.GetDriverID() == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) {
         const u32 major = version >> 14;
         const u32 minor = version & 0x3fff;
-        return fmt::format("{}.{}", major, minor);
+        return std::format("{}.{}", major, minor);
     }
     return GetReadableVersion(version);
 }
 
 std::string BuildCommaSeparatedExtensions(
     const std::set<std::string, std::less<>>& available_extensions) {
-    return fmt::format("{}", fmt::join(available_extensions, ","));
+    std::string joined;
+
+    for (const auto &s : available_extensions) {
+        if (joined.empty())
+            joined += ',';
+
+        joined += s;
+    }
+
+    return joined;
 }
 
 } // Anonymous namespace
@@ -135,7 +152,7 @@ try
                             dld,
                             VK_API_VERSION_1_1,
                             render_window.GetWindowInfo().type,
-                            Settings::values.renderer_debug.GetValue()))
+                            Settings::values.renderer_debug.GetValue(), &instance_extensions))
     // Create debug messenger if debug is enabled
     , debug_messenger(Settings::values.renderer_debug ? CreateDebugUtilsCallback(instance)
                                                     : vk::DebugUtilsMessenger{})
@@ -180,6 +197,10 @@ try
     , frame_gen(memory_allocator, scheduler)
 #endif
 {
+    // The overlay panels go on the screen only: not in screenshots or the applets' capture
+    blit_swapchain.DrawOverlayPanels(true);
+
+    PublishVideoDevice();
 
     if (Settings::values.renderer_force_max_clock.GetValue() && device.ShouldBoostClocks()) {
         turbo_mode.emplace(instance, dld);
@@ -193,15 +214,55 @@ try
     Report();
 } catch (const vk::Exception& exception) {
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
-    throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
+    throw std::runtime_error{std::format("Vulkan initialization error {}", exception.what())};
 }
 
 RendererVulkan::~RendererVulkan() {
+    FFmpeg::SetVulkanVideoDevice(nullptr);
     scheduler.RegisterOnSubmit([] {});
     void(device.GetLogical().WaitIdle());
 }
 
+void RendererVulkan::PublishVideoDevice() {
+    const auto decode_family = device.GetVideoDecodeFamily();
+    if (!decode_family) {
+        return;
+    }
+    auto video = std::make_shared<FFmpeg::VulkanVideoDevice>();
+    video->get_instance_proc_addr = dld.vkGetInstanceProcAddr;
+    video->instance = *instance;
+    video->physical = device.GetPhysical();
+    video->device = *device.GetLogical();
+    const auto& extensions = device.GetLoadedExtensions();
+    video->device_extensions.assign(extensions.begin(), extensions.end());
+    video->instance_extensions = instance_extensions;
+    video->enabled_features = &device.GetEnabledFeatures();
+    // FFmpeg prepares and downloads frames on the graphics queue and decodes on its own queue;
+    // its images are shared by both families, so the renderer samples them without transfers.
+    const u32 graphics = device.GetGraphicsFamily();
+    const auto families = device.GetPhysical().GetQueueFamilyProperties();
+    video->queue_families = {
+        {graphics, 1,
+         families[graphics].queueFlags &
+             (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT),
+         0},
+        {*decode_family, 1, VK_QUEUE_VIDEO_DECODE_BIT_KHR, device.GetVideoDecodeOperations()},
+    };
+    video->decode_operations = device.GetVideoDecodeOperations();
+    auto decode_queue_mutex = std::make_shared<std::mutex>();
+    video->lock_queue = [this, graphics, decode_queue_mutex](u32 family, u32) {
+        (family == graphics ? scheduler.submit_mutex : *decode_queue_mutex).lock();
+    };
+    video->unlock_queue = [this, graphics, decode_queue_mutex](u32 family, u32) {
+        (family == graphics ? scheduler.submit_mutex : *decode_queue_mutex).unlock();
+    };
+    FFmpeg::SetVulkanVideoDevice(std::move(video));
+}
+
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    VideoCore::FrameDiag::EndFrame();
+    Core::JitWarmup::Instance().EndFrame();
+    VideoCore::LookaheadDiag::EndFrame();
     SCOPE_EXIT {
         render_window.OnFrameDisplayed();
     };
@@ -213,6 +274,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     }
 
     RenderScreenshot(framebuffers);
+    DumpFrame(framebuffers);
     Frame* frame = present_manager.GetRenderFrame();
 
     scheduler.RequestOutsideRenderPassOperationContext();
@@ -220,6 +282,12 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
                                render_window.GetFramebufferLayout(),
                                present_manager.SwapchainImageCount(),
                                swapchain.GetImageViewFormat());
+    if (VideoCore::VicDiag::CaptureEnabled()) {
+        const auto layout = Layout::DefaultFrameLayout(160, 90);
+        const auto capture = RenderToBuffer(framebuffers, layout, VK_FORMAT_B8G8R8A8_UNORM,
+                                            layout.width * layout.height * 4);
+        VideoCore::VicDiag::CaptureFrame(capture.Mapped(), layout.width, layout.height);
+    }
 
 #ifdef HAS_LSFG
     void(frame_gen.WantedGenerations(present_manager.MaxExtraFrames()));
@@ -253,7 +321,7 @@ void RendererVulkan::Report() const {
     const std::string vendor_name{device.GetVendorName()};
     const std::string model_name{device.GetModelName()};
     const std::string driver_version = GetDriverVersion(device);
-    const std::string driver_name = fmt::format("{} {}", vendor_name, driver_version);
+    const std::string driver_name = std::format("{} {}", vendor_name, driver_version);
 
     const std::string api_version = GetReadableVersion(device.ApiVersion());
 
@@ -265,6 +333,8 @@ void RendererVulkan::Report() const {
     LOG_INFO(Render_Vulkan, "Device: {}", model_name);
     LOG_INFO(Render_Vulkan, "Vulkan: {}", api_version);
     LOG_INFO(Render_Vulkan, "Available VRAM: {:.2f} GiB", available_vram);
+    LOG_INFO(Render_Vulkan, "Depth clip enable (VK_EXT_depth_clip_enable): {}",
+             device.IsExtDepthClipEnableSupported() ? "supported" : "not supported");
 }
 
 vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConfig> framebuffers,
@@ -294,6 +364,48 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     // Copy backing image data to the capture buffer
     dst_buffer.Invalidate();
     return dst_buffer;
+}
+
+void RendererVulkan::DumpFrame(std::span<const Tegra::FramebufferConfig> framebuffers) {
+    // EDEN_DUMP_FRAMES=100,250,... (testing): saves those presented frames as PPM images in
+    // EDEN_DUMP_DIR (default the working directory), to compare renderer changes headless.
+    static const std::vector<u64> wanted = [] {
+        std::vector<u64> frames;
+        if (const char* value = std::getenv("EDEN_DUMP_FRAMES")) {
+            std::string_view list{value};
+            while (!list.empty()) {
+                const size_t comma = list.find(',');
+                frames.push_back(std::strtoull(std::string{list.substr(0, comma)}.c_str(),
+                                               nullptr, 10));
+                list = comma == std::string_view::npos ? std::string_view{} : list.substr(comma + 1);
+            }
+        }
+        return frames;
+    }();
+    static u64 frame_number = 0;
+    ++frame_number;
+    if (wanted.empty() || std::ranges::find(wanted, frame_number) == wanted.end()) {
+        return;
+    }
+    const auto layers = Tegra::FilterLayerStack(framebuffers, renderer_settings.screenshot_layer_stack,
+                                                screenshot_layer_scratch);
+    const Layout::FramebufferLayout layout{render_window.GetFramebufferLayout()};
+    const auto buffer = RenderToBuffer(layers, layout, VK_FORMAT_B8G8R8A8_UNORM,
+                                       layout.width * layout.height * 4);
+    const char* const dir = std::getenv("EDEN_DUMP_DIR");
+    const std::string path =
+        std::format("{}/frame-{:06}.ppm", dir != nullptr ? dir : ".", frame_number);
+    std::ofstream out{path, std::ios::binary};
+    out << std::format("P6\n{} {}\n255\n", layout.width, layout.height);
+    const std::span<const u8> bgra{buffer.Mapped()};
+    std::vector<u8> rgb(size_t{layout.width} * layout.height * 3);
+    for (size_t i = 0; i < size_t{layout.width} * layout.height; ++i) {
+        rgb[i * 3 + 0] = bgra[i * 4 + 2];
+        rgb[i * 3 + 1] = bgra[i * 4 + 1];
+        rgb[i * 3 + 2] = bgra[i * 4 + 0];
+    }
+    out.write(reinterpret_cast<const char*>(rgb.data()), static_cast<std::streamsize>(rgb.size()));
+    LOG_INFO(Render_Vulkan, "Dumped frame {} to {}", frame_number, path);
 }
 
 void RendererVulkan::RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers) {

@@ -25,6 +25,7 @@
 #include "video_core/renderer_opengl/gl_device.h"
 #include "video_core/renderer_opengl/gl_query_cache.h"
 #include "video_core/renderer_opengl/gl_rasterizer.h"
+#include "video_core/texture_cache/bcn_cache.h"
 #include "video_core/renderer_opengl/gl_shader_cache.h"
 #include "video_core/renderer_opengl/gl_staging_buffer_pool.h"
 #include "video_core/renderer_opengl/gl_texture_cache.h"
@@ -149,6 +150,7 @@ void RasterizerOpenGL::SyncVertexInstances() {
 
 void RasterizerOpenGL::LoadDiskResources(u64 title_id, std::stop_token stop_loading,
                                          const VideoCore::DiskResourceLoadCallback& callback) {
+    VideoCommon::SetBcnTitleId(title_id);
     shader_cache.LoadDiskResources(title_id, stop_loading, callback);
 }
 
@@ -643,6 +645,11 @@ void RasterizerOpenGL::WaitForIdle() {
 void RasterizerOpenGL::FragmentBarrier() {
     glTextureBarrier();
     glMemoryBarrier(GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+}
+
+void RasterizerOpenGL::DescriptorCacheInvalidated(bool sampler) {
+    std::scoped_lock lock{texture_cache.mutex};
+    texture_cache.DescriptorCacheInvalidated(sampler);
 }
 
 void RasterizerOpenGL::TiledCacheBarrier() {

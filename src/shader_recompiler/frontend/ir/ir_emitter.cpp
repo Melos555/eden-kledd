@@ -2040,6 +2040,10 @@ U1 IREmitter::IsTextureScaled(const U32& index) {
     return Inst<U1>(Opcode::IsTextureScaled, index);
 }
 
+U1 IREmitter::IsTextureElementScaled(const U32& index, const U32& element) {
+    return Inst<U1>(Opcode::IsTextureElementScaled, index, element);
+}
+
 U1 IREmitter::IsImageScaled(const U32& index) {
     return Inst<U1>(Opcode::IsImageScaled, index);
 }

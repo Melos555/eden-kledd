@@ -114,6 +114,7 @@ public:
     void WaitForIdle() override;
     void FragmentBarrier() override;
     void TiledCacheBarrier() override;
+    void DescriptorCacheInvalidated(bool sampler) override;
     void FlushCommands() override;
     void TickFrame() override;
     bool AccelerateConditionalRendering() override;

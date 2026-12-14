@@ -14,6 +14,8 @@
 #include "common/error.h"
 #include "common/logging.h"
 #include "common/assert.h"
+#include "common/thread_cpu.h"
+#include "common/watchdog.h"
 #include "common/thread.h"
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -486,8 +488,7 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
     RememberCurrentThreadNice(tid, nice_value);
 #elif defined(__linux__)
     const int nice_value = NiceValueForPriority(new_priority);
-    const pid_t tid = gettid();
-    if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), nice_value) != 0) {
+    if (setpriority(PRIO_PROCESS, 0, nice_value) != 0) {
         LOG_DEBUG(Common, "Could not set thread nice value to {}: {}", nice_value,
                   GetLastErrorMsg());
     }
@@ -505,6 +506,8 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
 }
 
 void SetCurrentThreadName(const char* name) {
+    Common::Watchdog::RegisterCurrentThread(name);
+    Common::ThreadCpu::RegisterCurrentThread(name);
 #ifdef _MSC_VER
     // Sets the debugger-visible name of the current thread.
     if (auto pf = (decltype(&SetThreadDescription))(void*)GetProcAddress(GetModuleHandle(TEXT("KernelBase.dll")), "SetThreadDescription"); pf)

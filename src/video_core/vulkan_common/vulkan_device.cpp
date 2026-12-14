@@ -5,8 +5,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <bit>
 #include <bitset>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -16,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-#include <fmt/format.h>
+#include <format>
 
 #include "common/assert.h"
 #include "common/fs/fs.h"
@@ -478,6 +480,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     }
 
     SetupFamilies(surface);
+    SetupVideoDecode();
     const auto queue_cis = GetDeviceQueueCreateInfos();
 
     // GetSuitability has already configured the linked list of features for us.
@@ -711,14 +714,23 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         descriptor_indexing.shaderStorageBufferArrayNonUniformIndexing = false;
         descriptor_indexing.shaderInputAttachmentArrayNonUniformIndexing = false;
         descriptor_indexing.descriptorBindingUniformBufferUpdateAfterBind = false;
-        descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind = false;
+        // The GPU texture table (EDEN_GPU_TABLE=1) updates its image and sampler arrays while
+        // they're bound.
+        if (!gpu_texture_table_requested) {
+            descriptor_indexing.descriptorBindingSampledImageUpdateAfterBind = false;
+        }
         descriptor_indexing.descriptorBindingStorageImageUpdateAfterBind = false;
         descriptor_indexing.descriptorBindingStorageBufferUpdateAfterBind = false;
         descriptor_indexing.descriptorBindingUniformTexelBufferUpdateAfterBind = false;
         descriptor_indexing.descriptorBindingStorageTexelBufferUpdateAfterBind = false;
-        descriptor_indexing.descriptorBindingUpdateUnusedWhilePending = false;
+        if (!gpu_texture_table_requested) {
+            descriptor_indexing.descriptorBindingUpdateUnusedWhilePending = false;
+        }
         descriptor_indexing.descriptorBindingVariableDescriptorCount = false;
-        descriptor_indexing.runtimeDescriptorArray = false;
+        // The GPU texture table's shaders declare runtime-sized descriptor arrays.
+        if (!gpu_texture_table_requested) {
+            descriptor_indexing.runtimeDescriptorArray = false;
+        }
     }
 
     // VK_EXT_descriptor_buffer requires VK_KHR_buffer_device_address
@@ -1209,6 +1221,11 @@ bool Device::GetSuitability(bool requires_swapchain) {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
         SetNext(next, properties.descriptor_buffer);
     }
+    if (extensions.graphics_pipeline_library) {
+        properties.graphics_pipeline_library.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
+        SetNext(next, properties.graphics_pipeline_library);
+    }
     if (extensions.subgroup_size_control || features.subgroup_size_control.subgroupSizeControl) {
         properties.subgroup_size_control.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
@@ -1228,6 +1245,11 @@ bool Device::GetSuitability(bool requires_swapchain) {
         properties.custom_border_color.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_PROPERTIES_EXT;
         SetNext(next, properties.custom_border_color);
+    }
+    if (extensions.descriptor_indexing || instance_version >= VK_API_VERSION_1_2) {
+        properties.descriptor_indexing.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+        SetNext(next, properties.descriptor_indexing);
     }
 
     // Perform the property fetch.
@@ -1343,10 +1365,33 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.depth_clip_control, features.depth_clip_control,
                                        VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
 
+    extensions.depth_clip_enable = features.depth_clip_enable.depthClipEnable;
+    RemoveExtensionFeatureIfUnsuitable(extensions.depth_clip_enable, features.depth_clip_enable,
+                                       VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+
     // VK_EXT_descriptor_buffer
     extensions.descriptor_buffer = features.descriptor_buffer.descriptorBuffer;
     RemoveExtensionFeatureIfUnsuitable(extensions.descriptor_buffer, features.descriptor_buffer,
                                        VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+
+    // VK_EXT_graphics_pipeline_library: only when asked for (use_pipeline_libraries, or
+    // EDEN_PIPELINE_LIBRARIES=1 or =boot overriding it).
+    {
+        const char* const env = std::getenv("EDEN_PIPELINE_LIBRARIES");
+        const bool requested = env != nullptr && env[0] != '\0'
+                                   ? env[0] != '0'
+                                   : Settings::values.use_pipeline_libraries.GetValue();
+        extensions.graphics_pipeline_library =
+            requested && extensions.pipeline_library &&
+            features.graphics_pipeline_library.graphicsPipelineLibrary &&
+            properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking;
+        if (!extensions.graphics_pipeline_library) {
+            RemoveExtensionFeature(extensions.graphics_pipeline_library,
+                                   features.graphics_pipeline_library,
+                                   VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+            RemoveExtension(extensions.pipeline_library, VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME);
+        }
+    }
 
     // VK_EXT_extended_dynamic_state
     extensions.extended_dynamic_state = features.extended_dynamic_state.extendedDynamicState;
@@ -1467,6 +1512,22 @@ void Device::RemoveUnsuitableExtensions() {
     RemoveExtensionFeatureIfUnsuitable(extensions.transform_feedback, features.transform_feedback,
                                        VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
 
+    // VK_EXT_attachment_feedback_loop_layout, and its dynamic state when the driver has it (the
+    // feedback loop enabled per draw; without it, pipelines enable it statically).
+    // EDEN_NO_FEEDBACK_DYNAMIC_STATE=1 leaves the dynamic state out (tests the static path).
+    extensions.attachment_feedback_loop_layout =
+        features.attachment_feedback_loop_layout.attachmentFeedbackLoopLayout;
+    extensions.attachment_feedback_loop_dynamic_state =
+        extensions.attachment_feedback_loop_layout &&
+        features.attachment_feedback_loop_dynamic_state.attachmentFeedbackLoopDynamicState &&
+        std::getenv("EDEN_NO_FEEDBACK_DYNAMIC_STATE") == nullptr;
+    RemoveExtensionFeatureIfUnsuitable(extensions.attachment_feedback_loop_layout,
+                                       features.attachment_feedback_loop_layout,
+                                       VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
+    RemoveExtensionFeatureIfUnsuitable(extensions.attachment_feedback_loop_dynamic_state,
+                                       features.attachment_feedback_loop_dynamic_state,
+                                       VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+
     // VK_EXT_vertex_input_dynamic_state
     extensions.vertex_input_dynamic_state =
         features.vertex_input_dynamic_state.vertexInputDynamicState;
@@ -1487,10 +1548,26 @@ void Device::RemoveUnsuitableExtensions() {
                                VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     }
 
-    // VK_KHR_shader_quad_control
-    extensions.shader_quad_control = features.shader_quad_control.shaderQuadControl;
+    // VK_KHR_shader_maximal_reconvergence: a dependency of VK_KHR_shader_quad_control
+    extensions.shader_maximal_reconvergence =
+        features.shader_maximal_reconvergence.shaderMaximalReconvergence;
+    RemoveExtensionFeatureIfUnsuitable(extensions.shader_maximal_reconvergence,
+                                       features.shader_maximal_reconvergence,
+                                       VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+
+    // VK_KHR_shader_quad_control, which requires the two above
+    extensions.shader_quad_control = features.shader_quad_control.shaderQuadControl &&
+                                     extensions.shader_maximal_reconvergence &&
+                                     features.vulkan_memory_model.vulkanMemoryModel;
     RemoveExtensionFeatureIfUnsuitable(extensions.shader_quad_control, features.shader_quad_control,
                                        VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
+
+    // VK_AMD_shader_early_and_late_fragment_tests
+    extensions.shader_early_and_late_fragment_tests =
+        features.shader_early_and_late_fragment_tests.shaderEarlyAndLateFragmentTests;
+    RemoveExtensionFeatureIfUnsuitable(extensions.shader_early_and_late_fragment_tests,
+                                       features.shader_early_and_late_fragment_tests,
+                                       VK_AMD_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXTENSION_NAME);
 
     // VK_KHR_workgroup_memory_explicit_layout
     extensions.workgroup_memory_explicit_layout =
@@ -1578,6 +1655,92 @@ void Device::SetupFamilies(VkSurfaceKHR surface) {
     }
 }
 
+void Device::SetupVideoDecode() {
+    const char* vulkan_decode = std::getenv("EDEN_VIC_VULKAN_DECODE");
+    if (!Settings::values.gpu_video_processing.GetValue() ||
+        (vulkan_decode && *vulkan_decode == '0')) {
+        return;
+    }
+    // FFmpeg's Vulkan decoder records synchronization2 barriers and synchronizes its frames with
+    // timeline semaphores, using the core 1.3 entry points.
+    if (ApiVersion() < VK_API_VERSION_1_3 || !HasTimelineSemaphore() ||
+        !HasSynchronization2() || !dld.vkGetPhysicalDeviceQueueFamilyProperties2 ||
+        !supported_extensions.contains(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME) ||
+        !supported_extensions.contains(VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME)) {
+        return;
+    }
+    // The codecs the guest's NVDEC needs that this device can decode.
+    VkVideoCodecOperationFlagsKHR wanted{};
+    if (supported_extensions.contains(VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME)) {
+        wanted |= VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR;
+    }
+#ifdef VK_KHR_video_decode_vp9
+    if (supported_extensions.contains(VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME)) {
+        video_decode_vp9_features = VkPhysicalDeviceVideoDecodeVP9FeaturesKHR{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_DECODE_VP9_FEATURES_KHR,
+        };
+        VkPhysicalDeviceFeatures2 query{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &video_decode_vp9_features,
+        };
+        physical.GetFeatures2(query);
+        if (video_decode_vp9_features.videoDecodeVP9) {
+            wanted |= VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR;
+        }
+    }
+#endif
+    if (!wanted) {
+        return;
+    }
+    u32 count = 0;
+    dld.vkGetPhysicalDeviceQueueFamilyProperties2(physical, &count, nullptr);
+    std::vector<VkQueueFamilyVideoPropertiesKHR> video(
+        count, VkQueueFamilyVideoPropertiesKHR{
+                   .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_VIDEO_PROPERTIES_KHR});
+    std::vector<VkQueueFamilyProperties2> families(count);
+    for (u32 index = 0; index < count; ++index) {
+        families[index] = VkQueueFamilyProperties2{
+            .sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2,
+            .pNext = &video[index],
+        };
+    }
+    dld.vkGetPhysicalDeviceQueueFamilyProperties2(physical, &count, families.data());
+    // The decode family covering the most of the wanted codecs.
+    for (u32 index = 0; index < count; ++index) {
+        const auto& family = families[index].queueFamilyProperties;
+        const VkVideoCodecOperationFlagsKHR operations = video[index].videoCodecOperations & wanted;
+        if ((family.queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && family.queueCount > 0 &&
+            std::popcount(operations) > std::popcount(video_decode_operations)) {
+            video_decode_family = index;
+            video_decode_operations = operations;
+        }
+    }
+    if (!video_decode_family) {
+        return;
+    }
+    loaded_extensions.insert(VK_KHR_VIDEO_QUEUE_EXTENSION_NAME);
+    loaded_extensions.insert(VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME);
+    if (video_decode_operations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) {
+        loaded_extensions.insert(VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME);
+    }
+#ifdef VK_KHR_video_decode_vp9
+    if (video_decode_operations & VK_VIDEO_CODEC_OPERATION_DECODE_VP9_BIT_KHR) {
+        // VP9 decoding has a feature of its own that must be enabled with the extension.
+        loaded_extensions.insert(VK_KHR_VIDEO_DECODE_VP9_EXTENSION_NAME);
+        video_decode_vp9_features.pNext = features2.pNext;
+        features2.pNext = &video_decode_vp9_features;
+    }
+#endif
+    LOG_INFO(Render_Vulkan, "Vulkan video decoding enabled on queue family {} ({}{}{})",
+             *video_decode_family,
+             (video_decode_operations & VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR) ? "H.264" : "",
+             std::popcount(video_decode_operations) > 1 ? ", " : "",
+             (video_decode_operations & ~VkVideoCodecOperationFlagsKHR(
+                                            VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR))
+                 ? "VP9"
+                 : "");
+}
+
 bool Device::TryReserveCustomBorderColorSamplers(size_t count) const {
     const size_t limit = properties.custom_border_color.maxCustomBorderColorSamplers;
     if (limit == 0) {
@@ -1642,7 +1805,13 @@ void Device::CollectPhysicalMemoryInfo() {
     }
     if (is_integrated) {
         const s64 available_memory = static_cast<s64>(device_access_memory - device_initial_usage);
-        const u64 memory_size = Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Aggressive ? 6_GiB : 4_GiB;
+        // Conservative 6 GB keeps the Conservative freeing discipline with the larger
+        // budget: games like Hades 2 need the 6 GiB headroom on iGPUs without the aggressive
+        // mode's other behavior.
+        const u64 memory_size =
+            Settings::values.vram_usage_mode.GetValue() == Settings::VramUsageMode::Conservative
+                ? 4_GiB
+                : 6_GiB;
         device_access_memory = static_cast<u64>(std::max<s64>(std::min<s64>(available_memory - 8_GiB, memory_size), std::min<s64>(local_memory, memory_size)));
     } else {
         const u64 reserve_memory = std::min<u64>(device_access_memory / 8, 1_GiB);
@@ -1680,6 +1849,9 @@ std::vector<VkDeviceQueueCreateInfo> Device::GetDeviceQueueCreateInfos() const {
     static constexpr float QUEUE_PRIORITY = 1.0f;
 
     ::Common::unordered_set<u32> unique_queue_families{graphics_family, present_family};
+    if (video_decode_family) {
+        unique_queue_families.insert(*video_decode_family);
+    }
     std::vector<VkDeviceQueueCreateInfo> queue_cis;
     queue_cis.reserve(unique_queue_families.size());
 
@@ -1735,26 +1907,26 @@ void Device::InitializeGPULogging() {
 
         // Device information
         const auto& props = properties.properties;
-        driver_info += fmt::format("Device: {}\n", props.deviceName);
-        driver_info += fmt::format("Driver Name: {}\n", properties.driver.driverName);
-        driver_info += fmt::format("Driver Info: {}\n", properties.driver.driverInfo);
+        driver_info += std::format("Device: {}\n", props.deviceName);
+        driver_info += std::format("Driver Name: {}\n", properties.driver.driverName);
+        driver_info += std::format("Driver Info: {}\n", properties.driver.driverInfo);
 
         // Version information
         const u32 driver_version = props.driverVersion;
         const u32 api_version = props.apiVersion;
-        driver_info += fmt::format("Driver Version: {}.{}.{}\n",
+        driver_info += std::format("Driver Version: {}.{}.{}\n",
             VK_API_VERSION_MAJOR(driver_version),
             VK_API_VERSION_MINOR(driver_version),
             VK_API_VERSION_PATCH(driver_version));
-        driver_info += fmt::format("Vulkan API Version: {}.{}.{}\n",
+        driver_info += std::format("Vulkan API Version: {}.{}.{}\n",
             VK_API_VERSION_MAJOR(api_version),
             VK_API_VERSION_MINOR(api_version),
             VK_API_VERSION_PATCH(api_version));
-        driver_info += fmt::format("Driver ID: {}\n", static_cast<u32>(driver_id));
+        driver_info += std::format("Driver ID: {}\n", static_cast<u32>(driver_id));
 
         // Vendor and device IDs
-        driver_info += fmt::format("Vendor ID: {:#04x}\n", props.vendorID);
-        driver_info += fmt::format("Device ID: {:#04x}\n", props.deviceID);
+        driver_info += std::format("Vendor ID: {:#04x}\n", props.vendorID);
+        driver_info += std::format("Device ID: {:#04x}\n", props.deviceID);
 
         // Extensions - separate QCOM extensions from others
         driver_info += "\n=== Loaded Vulkan Extensions ===\n";
@@ -1773,7 +1945,7 @@ void Device::InitializeGPULogging() {
         if (!qcom_exts.empty()) {
             driver_info += "\nQualcomm Proprietary Extensions:\n";
             for (const auto& ext : qcom_exts) {
-                driver_info += fmt::format("  - {}\n", ext);
+                driver_info += std::format("  - {}\n", ext);
             }
         }
 
@@ -1781,11 +1953,11 @@ void Device::InitializeGPULogging() {
         if (!other_exts.empty()) {
             driver_info += "\nStandard Extensions:\n";
             for (const auto& ext : other_exts) {
-                driver_info += fmt::format("  - {}\n", ext);
+                driver_info += std::format("  - {}\n", ext);
             }
         }
 
-        driver_info += fmt::format("\nTotal Extensions Loaded: {}\n", loaded_extensions.size());
+        driver_info += std::format("\nTotal Extensions Loaded: {}\n", loaded_extensions.size());
 
         GPU::Logging::GPULogger::GetInstance().LogDriverDebugInfo(driver_info);
     }

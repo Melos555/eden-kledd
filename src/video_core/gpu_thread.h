@@ -7,7 +7,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <optional>
@@ -85,14 +84,11 @@ struct CommandDataContainer {
     CommandDataContainer() = default;
 
     explicit CommandDataContainer(CommandData&& data_, u64 next_fence_, bool block_)
-        : data{std::move(data_)}, fence{next_fence_}, block(block_),
-          enqueued{std::chrono::steady_clock::now()} {}
+        : data{std::move(data_)}, fence{next_fence_}, block(block_) {}
 
     CommandData data;
     u64 fence{};
     bool block{};
-    /// eden-kledd diagnostic: when this command was queued, to measure how far the GPU thread lags
-    std::chrono::steady_clock::time_point enqueued{};
 };
 
 /// Struct used to synchronize the GPU thread
@@ -100,7 +96,7 @@ struct SynchState final {
     using CommandQueue = Common::SPSCQueue<CommandDataContainer>;
     std::mutex write_lock;
     CommandQueue queue;
-    u64 last_fence{};
+    std::atomic<u64> last_fence{};
     std::atomic<u64> signaled_fence{};
     std::condition_variable_any cv;
 };
@@ -139,6 +135,7 @@ private:
     VideoCore::RasterizerInterface* rasterizer = nullptr;
     SynchState state;
     std::jthread thread;
+    u64 watchdog_state = 0;
 };
 
 } // namespace VideoCommon::GPUThread

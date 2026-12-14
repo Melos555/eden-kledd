@@ -38,6 +38,7 @@ private:
         android::BufferItem item{};
         ReleaseFrameNumber release_frame_number{};
         u64 last_acquire_frame{0};
+        u32 vsyncs_held_for_gpu{0};
         bool is_acquired{false};
     };
 
@@ -52,7 +53,7 @@ private:
 private:
     bool TryAcquireFramebufferLocked(Layer& layer, Framebuffer& framebuffer);
     CacheStatus CacheFramebufferLocked(Layer& layer, ConsumerId consumer_id);
-    void ReleaseFramebuffersLocked(Display& display);
+    void ReleaseFramebuffersLocked(Display& display, Nvidia::Devices::nvdisp_disp0& nvdisp);
 };
 
 } // namespace Service::Nvnflinger

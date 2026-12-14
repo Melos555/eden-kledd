@@ -1,7 +1,11 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include "video_core/host1x/vic_gpu.h"
 
 #include <functional>
 #include <optional>
@@ -32,6 +36,7 @@ enum class LoadCallbackStage {
     Prepare,
     Build,
     Complete,
+    ConvertTextures, ///< Converting new ASTC exports into the BCn cache (value / total textures)
 };
 using DiskResourceLoadCallback = std::function<void(LoadCallbackStage, std::size_t, std::size_t)>;
 
@@ -136,11 +141,24 @@ public:
     /// Notify the host renderer to make available previous render target writes.
     virtual void TiledCacheBarrier() = 0;
 
+    /// The guest invalidated (part of) its texture data cache, or made render target writes
+    /// available to texture reads: from now on its texture reads may see data rendered before.
+    virtual void TextureDataCacheInvalidated() {}
+
+    /// The guest invalidated its texture header cache (or with `sampler`, its sampler cache):
+    /// texture headers (sampler headers) are read from memory again on their next use.
+    virtual void DescriptorCacheInvalidated([[maybe_unused]] bool sampler) {}
+
     /// Notify the rasterizer to send all written commands to the host GPU.
     virtual void FlushCommands() = 0;
 
     /// Notify rasterizer that a frame is about to finish
     virtual void TickFrame() = 0;
+
+    virtual bool SupportsVicAcceleration() const { return false; }
+    virtual bool AccelerateVic(const Tegra::Host1x::VicGpuJob&) { return false; }
+    virtual bool ReadVicSurface(const std::shared_ptr<Tegra::Host1x::VicGpuState>&,
+                                std::span<u8>, bool) { return false; }
 
     virtual bool AccelerateConditionalRendering() {
         return false;

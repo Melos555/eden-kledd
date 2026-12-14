@@ -10,9 +10,17 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/CMakeModules/find")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/externals/cmake-modules")
 
+# run compiler checks before everything else
+include(CompilerChecks)
+
 set(CPM_SOURCE_CACHE ${CMAKE_SOURCE_DIR}/.cache/cpm)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-set(CMAKE_CXX_SCAN_FOR_MODULES 0)
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
+
+# force cmdlines to use rsp files to avoid 8191 char limit on winblows
+if (CMAKE_GENERATOR MATCHES "Ninja" AND WIN32)
+    set(CMAKE_NINJA_FORCE_RESPONSE_FILE ON)
+endif()
 
 include(DetectPlatform)
 include(DetectArchitecture)
@@ -67,7 +75,6 @@ if (YUZU_STATIC_ROOM)
     set(OpenSSL_FORCE_SYSTEM ON)
 
     set(zstd_FORCE_BUNDLED ON)
-    set(fmt_FORCE_BUNDLED ON)
 endif()
 
 # qt stuff
@@ -133,17 +140,17 @@ if (YUZU_STATIC_BUILD)
         set(YUZU_USE_BUNDLED_FFMPEG ON)
         set(YUZU_USE_BUNDLED_SDL3 ON)
         set(YUZU_USE_BUNDLED_OPENSSL ON)
-
-        set(HTTPLIB_USE_BROTLI_IF_AVAILABLE OFF)
     elseif(APPLE)
         set(YUZU_USE_BUNDLED_FFMPEG ON)
         set(YUZU_USE_BUNDLED_SDL3 ON)
         set(YUZU_USE_BUNDLED_OPENSSL ON)
 
         # these libs do not properly provide static libs/let you do it with cmake
-        set(fmt_FORCE_BUNDLED ON)
         set(SPIRV-Headers_FORCE_BUNDLED ON)
         set(zstd_FORCE_BUNDLED ON)
+
+        # broken, idk why
+        set(lz4_FORCE_BUNDLED ON)
     endif()
 endif()
 
@@ -368,7 +375,7 @@ endif()
 # Configure C++ standard
 # ===========================
 
-set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Output binaries to bin/
@@ -401,14 +408,13 @@ if (OpenSSL_ADDED)
     add_compile_definitions(YUZU_BUNDLED_OPENSSL)
 endif()
 
-message(STATUS "Fetching needed dependencies with CPM")
-
 set(BUILD_SHARED_LIBS OFF)
 set(BUILD_TESTING OFF)
 set(ENABLE_TESTING OFF)
 
 # boost
-set(BOOST_INCLUDE_LIBRARIES algorithm icl pool container heap asio headers process filesystem crc variant)
+set(BOOST_INCLUDE_LIBRARIES algorithm icl pool container heap asio headers
+    process filesystem crc variant pfr)
 
 AddJsonPackage(boost)
 
@@ -432,9 +438,6 @@ if (Boost_ADDED)
     endif()
 endif()
 
-# fmt
-AddJsonPackage(fmt)
-
 # lz4
 AddJsonPackage(lz4)
 
@@ -449,9 +452,6 @@ if (zstd_ADDED)
     add_library(zstd::zstd ALIAS libzstd_static)
     add_library(zstd::libzstd ALIAS libzstd_static)
 endif()
-
-# nlohmann
-AddJsonPackage(nlohmann)
 
 if (NOT YUZU_STATIC_ROOM)
     # zlib
@@ -521,7 +521,8 @@ elseif (WIN32)
     set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} winmm iphlpapi ws2_32 wlanapi)
     if (MINGW)
         # PSAPI is the Process Status API
-        set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} psapi imm32 version crypt32 rpcrt4 gdi32 wldap32 mswsock)
+        set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} psapi imm32 version
+            crypt32 rpcrt4 gdi32 wldap32 mswsock bcrypt)
     endif()
 elseif (MANAGARM)
     set(PLATFORM_LIBRARIES iconv intl)
@@ -549,6 +550,7 @@ if (NOT YUZU_STATIC_ROOM)
     find_package(VulkanMemoryAllocator)
     find_package(VulkanUtilityLibraries)
     find_package(SimpleIni)
+    find_package(xxHash)
     find_package(sirit)
     find_package(gamemode)
     find_package(frozen)
@@ -594,7 +596,7 @@ if (ENABLE_QT)
         list(APPEND CMAKE_PREFIX_PATH "${Qt6_DIR}")
     endif()
 
-    find_package(Qt6 REQUIRED COMPONENTS Core)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Core)
 
     if (NOT DEFINED QT_TARGET_PATH)
         get_target_property(qtcore_path Qt6::Core LOCATION_Release)
@@ -746,4 +748,24 @@ if (YUZU_INSTALL_UDEV_RULES)
 
     install(FILES "dist/72-eden-input.rules"
         DESTINATION "${CMAKE_INSTALL_LIBDIR}/udev/rules.d")
+endif()
+
+option(EDEN_VIC_TESTS "Build standalone VIC CPU/shader replay harness" OFF)
+if (EDEN_VIC_TESTS)
+    find_library(VIC_VULKAN_LOADER NAMES vulkan REQUIRED)
+    add_executable(vic_gpu_replay tools/vic_gpu/replay.cpp tools/vic_gpu/vulkan_test.cpp)
+    target_include_directories(vic_gpu_replay PRIVATE src)
+    target_link_libraries(vic_gpu_replay PRIVATE video_core ${VIC_VULKAN_LOADER})
+    add_executable(vic_import_lifetime tools/vic_gpu/import_lifetime.cpp
+                   src/frontend_common/play_time_manager.cpp)
+    target_include_directories(vic_import_lifetime PRIVATE src)
+    target_link_libraries(vic_import_lifetime PRIVATE video_core ${VIC_VULKAN_LOADER})
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+        CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_executable(vic_gpu_replay_sse41 tools/vic_gpu/replay.cpp tools/vic_gpu/vulkan_test.cpp
+                       src/video_core/host1x/vic_software.cpp)
+        target_include_directories(vic_gpu_replay_sse41 PRIVATE src)
+        target_compile_options(vic_gpu_replay_sse41 PRIVATE -msse4.1)
+        target_link_libraries(vic_gpu_replay_sse41 PRIVATE video_core ${VIC_VULKAN_LOADER})
+    endif()
 endif()
