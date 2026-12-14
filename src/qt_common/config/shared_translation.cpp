@@ -312,6 +312,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "unlocked."));
     INSERT(Settings, barrier_feedback_loops, tr("Barrier feedback loops"),
            tr("Improves rendering of transparency effects in specific games."));
+    INSERT(Settings, kledd_partial_astc, tr("[Kledd] Partial ASTC refresh (Nomad)"),
+           tr("When a game streams data into an ASTC texture it already uses, re-decode only the "
+              "rewritten rows.\nOff: the whole texture is decoded again. Switches live."));
     INSERT(Settings, bcn_cache_enabled, tr("Use BCn texture cache"),
            tr("Loads converted BCn versions of ASTC textures instead of decoding them, and saves "
               "the ASTC textures that aren't converted yet. Convert them by right-clicking the "

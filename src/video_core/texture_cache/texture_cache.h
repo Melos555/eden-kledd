@@ -2664,7 +2664,8 @@ bool TextureCache<P>::IsPartialAstcRefreshable(const Image& image) const {
     } else {
         // EDEN_NO_PARTIAL_ASTC=1 turns partial refreshes off, for A/B testing.
         static const bool disabled = std::getenv("EDEN_NO_PARTIAL_ASTC") != nullptr;
-        return !disabled && True(image.flags & ImageFlagBits::AcceleratedUpload) &&
+        return !disabled && Settings::values.kledd_partial_astc.GetValue() &&
+               True(image.flags & ImageFlagBits::AcceleratedUpload) &&
                False(image.flags & ImageFlagBits::Rescaled) &&
                IsPixelFormatASTC(image.info.format) && image.info.type == ImageType::e2D &&
                image.info.num_samples == 1;

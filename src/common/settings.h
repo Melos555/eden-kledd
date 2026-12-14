@@ -672,6 +672,11 @@ struct Values {
     // ASTC textures the cache doesn't have yet, for conversion.
     SwitchableSetting<bool> bcn_cache_enabled{linkage, false, "bcn_cache_enabled",
                                               Category::RendererAdvanced};
+    // eden-kledd: Nomad's partial ASTC refresh (re-decode only the rewritten rows of an ASTC
+    // texture the game streams into). Melos: with it on, doors on the RTX 2060 can "think" for
+    // seconds before opening (logs/v5-prime4.md). Read on every refresh, so it switches live.
+    SwitchableSetting<bool> kledd_partial_astc{linkage, true, "kledd_partial_astc",
+                                               Category::RendererHacks};
     // Converts the game's new ASTC exports into the BCn cache on the loading screen.
     SwitchableSetting<bool> bcn_convert_on_start{linkage, false, "bcn_convert_on_start",
                                                  Category::RendererAdvanced};
