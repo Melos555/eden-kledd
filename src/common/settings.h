@@ -817,6 +817,21 @@ struct Values {
     SwitchableSetting<bool> kledd_no_float_controls{linkage, false, "kledd_no_float_controls",
                                                     Category::RendererHacks};
 
+    // [Kledd] PowerVR test: drop every Vulkan extension Kenji-NX never enables (provoking vertex,
+    // maintenance5-8, push descriptors, transform feedback, line rasterization, color write
+    // enable, border color swizzle, quad control, cubic filters).
+    SwitchableSetting<bool> kledd_kenji_mode{linkage, false, "kledd_kenji_mode",
+                                             Category::RendererHacks};
+    SwitchableSetting<bool> kledd_no_provoking_vertex{linkage, false, "kledd_no_provoking_vertex",
+                                                      Category::RendererHacks};
+    SwitchableSetting<bool> kledd_no_maintenance{linkage, false, "kledd_no_maintenance",
+                                                 Category::RendererHacks};
+    SwitchableSetting<bool> kledd_no_push_descriptor{linkage, false, "kledd_no_push_descriptor",
+                                                     Category::RendererHacks};
+    // [Kledd] Android switchboard: allow several test switches on at once.
+    Setting<bool> kledd_switchboard_multi{linkage, false, "kledd_switchboard_multi",
+                                          Category::RendererHacks};
+
     // [Kledd] PowerVR last-vertex test (needs kledd_deindex): 0 = off, 1 = append one zero-area
     // triangle (3 vertices), 2 = append two (6 vertices) after each de-indexed draw.
     SwitchableSetting<u32, true> kledd_deindex_pad{linkage,

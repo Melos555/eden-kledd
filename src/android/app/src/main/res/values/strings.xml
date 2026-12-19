@@ -1934,6 +1934,16 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_switchboard_baseline">No switch (plain run)</string>
     <string name="kledd_switchboard_reset">Reset tested marks</string>
     <string name="kledd_switchboard_reset_description">Clears the green marks so a new round of tests starts fresh.</string>
+    <string name="kledd_switchboard_multi">Allow several switches at once</string>
+    <string name="kledd_switchboard_multi_description">Off: turning a test switch on turns the others off. On: any mix can be on together. A mixed run is remembered as a combo and doesn't turn single switches green.</string>
+    <string name="kledd_kenji_mode">[Kledd] Kenji mode (no extra extensions)</string>
+    <string name="kledd_kenji_mode_description">Turns off every Vulkan extension Kenji-NX never uses: provoking vertex, maintenance 5 to 8, push descriptors, transform feedback, line rasterization, color write enable, border color swizzle, quad control, cubic filtering. Restart the game after changing.</string>
+    <string name="kledd_no_provoking_vertex">[Kledd] No provoking vertex extension</string>
+    <string name="kledd_no_provoking_vertex_description">Turns off VK_EXT_provoking_vertex, so every triangle uses the Vulkan default lead corner like Kenji-NX. Restart the game after changing.</string>
+    <string name="kledd_no_maintenance">[Kledd] No maintenance 5 to 8</string>
+    <string name="kledd_no_maintenance_description">Turns off VK_KHR_maintenance5, 6, 7 and 8. Restart the game after changing.</string>
+    <string name="kledd_no_push_descriptor">[Kledd] No push descriptors</string>
+    <string name="kledd_no_push_descriptor_description">Turns off VK_KHR_push_descriptor, so shader resources are bound with normal descriptor sets like Kenji-NX. Restart the game after changing.</string>
     <string name="kledd_draw_own_pass">[Kledd] Every draw in its own render pass</string>
     <string name="kledd_draw_own_pass_description">Ends the render pass after every draw so the tile GPU finishes each draw on its own. Slow, for testing only.</string>
     <string name="kledd_whole_outputs">[Kledd] Vertex outputs written whole</string>

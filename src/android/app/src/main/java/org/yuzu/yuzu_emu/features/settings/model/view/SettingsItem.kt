@@ -519,6 +519,41 @@ abstract class SettingsItem(
                 )
             )
             put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_KENJI_MODE,
+                    titleId = R.string.kledd_kenji_mode,
+                    descriptionId = R.string.kledd_kenji_mode_description
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_NO_PROVOKING_VERTEX,
+                    titleId = R.string.kledd_no_provoking_vertex,
+                    descriptionId = R.string.kledd_no_provoking_vertex_description
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_NO_MAINTENANCE,
+                    titleId = R.string.kledd_no_maintenance,
+                    descriptionId = R.string.kledd_no_maintenance_description
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_NO_PUSH_DESCRIPTOR,
+                    titleId = R.string.kledd_no_push_descriptor,
+                    descriptionId = R.string.kledd_no_push_descriptor_description
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_SWITCHBOARD_MULTI,
+                    titleId = R.string.kledd_switchboard_multi,
+                    descriptionId = R.string.kledd_switchboard_multi_description
+                )
+            )
+            put(
                 SingleChoiceSetting(
                     IntSetting.RENDERER_ASTC_DECODE_METHOD,
                     titleId = R.string.accelerate_astc,

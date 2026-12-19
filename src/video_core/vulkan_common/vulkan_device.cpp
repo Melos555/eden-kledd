@@ -1570,6 +1570,51 @@ void Device::RemoveUnsuitableExtensions() {
     extensions.synchronization2 = features.synchronization2.synchronization2;
     RemoveExtensionFeatureIfUnsuitable(extensions.synchronization2, features.synchronization2,
                                        VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+
+    // [Kledd] PowerVR test switches: drop extensions Kenji-NX (Ryujinx) never enables.
+    const bool kledd_kenji = Settings::values.kledd_kenji_mode.GetValue();
+    const auto kledd_drop = [&](bool& ext, auto& feature, const char* name) {
+        if (ext) {
+            RemoveExtensionFeature(ext, feature, name);
+            LOG_INFO(Render_Vulkan, "[Kledd] {} disabled (test switch)", name);
+        }
+    };
+    const auto kledd_drop_plain = [&](bool& ext, const char* name) {
+        if (ext || loaded_extensions.contains(name)) {
+            RemoveExtension(ext, name);
+            LOG_INFO(Render_Vulkan, "[Kledd] {} disabled (test switch)", name);
+        }
+    };
+    if (kledd_kenji || Settings::values.kledd_no_provoking_vertex.GetValue()) {
+        kledd_drop(extensions.provoking_vertex, features.provoking_vertex,
+                   VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    }
+    if (kledd_kenji || Settings::values.kledd_no_maintenance.GetValue()) {
+        kledd_drop(extensions.maintenance5, features.maintenance5,
+                   VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+        kledd_drop(extensions.maintenance6, features.maintenance6,
+                   VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
+        kledd_drop_plain(extensions.maintenance7, VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+        kledd_drop_plain(extensions.maintenance8, VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    }
+    if (kledd_kenji || Settings::values.kledd_no_push_descriptor.GetValue()) {
+        kledd_drop_plain(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    }
+    if (kledd_kenji) {
+        kledd_drop(extensions.transform_feedback, features.transform_feedback,
+                   VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME);
+        kledd_drop(extensions.line_rasterization, features.line_rasterization,
+                   VK_EXT_LINE_RASTERIZATION_EXTENSION_NAME);
+        kledd_drop(extensions.color_write_enable, features.color_write_enable,
+                   VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
+        kledd_drop(extensions.border_color_swizzle, features.border_color_swizzle,
+                   VK_EXT_BORDER_COLOR_SWIZZLE_EXTENSION_NAME);
+        kledd_drop(extensions.shader_quad_control, features.shader_quad_control,
+                   VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
+        kledd_drop_plain(extensions.filter_cubic, VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
+        kledd_drop_plain(extensions.filter_cubic_img, VK_IMG_FILTER_CUBIC_EXTENSION_NAME);
+        LOG_INFO(Render_Vulkan, "[Kledd] Kenji mode: extension set trimmed (test switch)");
+    }
 }
 
 void Device::SetupFamilies(VkSurfaceKHR surface) {

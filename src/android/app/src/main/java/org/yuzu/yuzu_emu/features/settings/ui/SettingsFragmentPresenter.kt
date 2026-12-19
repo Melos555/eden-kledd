@@ -568,6 +568,7 @@ class SettingsFragmentPresenter(
                     isRunnable = false
                 ) {}
             )
+            add(BooleanSetting.KLEDD_SWITCHBOARD_MULTI.key)
             KleddTestSwitches.group.forEach { add(it.key) }
             add(
                 RunnableSetting(

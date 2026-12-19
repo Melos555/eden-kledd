@@ -19,6 +19,10 @@ object KleddTestSwitches {
     private const val KEY_LAST = "last_run"
 
     val group = listOf(
+        BooleanSetting.KLEDD_KENJI_MODE,
+        BooleanSetting.KLEDD_NO_PROVOKING_VERTEX,
+        BooleanSetting.KLEDD_NO_MAINTENANCE,
+        BooleanSetting.KLEDD_NO_PUSH_DESCRIPTOR,
         BooleanSetting.KLEDD_DRAW_OWN_PASS,
         BooleanSetting.KLEDD_WHOLE_OUTPUTS,
         BooleanSetting.KLEDD_NO_FLOAT_CONTROLS,
@@ -33,14 +37,25 @@ object KleddTestSwitches {
 
     /** Turn every other test switch off when [key] is turned on. */
     fun onSwitchedOn(key: String) {
+        if (BooleanSetting.KLEDD_SWITCHBOARD_MULTI.getBoolean(false)) {
+            return
+        }
         group.filter { it.key != key && it.getBoolean(false) }.forEach { it.setBoolean(false) }
     }
 
-    /** The test switch that is on right now, or [BASELINE] when none is. */
-    fun activeKey(): String = group.firstOrNull { it.getBoolean(false) }?.key ?: BASELINE
+    /** The test switches on right now joined with "+", or [BASELINE] when none is. */
+    fun activeKey(): String {
+        val on = group.filter { it.getBoolean(false) }.map { it.key }
+        return if (on.isEmpty()) BASELINE else on.joinToString("+")
+    }
 
     /** Called when a game starts: remember the active switch as tested. */
     fun markRunStarted() {
+        // Frame dumps are the visual proof for every run: keep them on.
+        if (!BooleanSetting.KLEDD_FRAME_DUMP.getBoolean(false)) {
+            BooleanSetting.KLEDD_FRAME_DUMP.setBoolean(true)
+            NativeConfig.saveGlobalConfig()
+        }
         val key = activeKey()
         val tested = tested().toMutableSet().apply { add(key) }
         prefs().edit().putStringSet(KEY_TESTED, tested).putString(KEY_LAST, key).apply()
@@ -55,6 +70,10 @@ object KleddTestSwitches {
 
     private fun titleOf(context: Context, key: String): String {
         val id = when (key) {
+            BooleanSetting.KLEDD_KENJI_MODE.key -> R.string.kledd_kenji_mode
+            BooleanSetting.KLEDD_NO_PROVOKING_VERTEX.key -> R.string.kledd_no_provoking_vertex
+            BooleanSetting.KLEDD_NO_MAINTENANCE.key -> R.string.kledd_no_maintenance
+            BooleanSetting.KLEDD_NO_PUSH_DESCRIPTOR.key -> R.string.kledd_no_push_descriptor
             BooleanSetting.KLEDD_DRAW_OWN_PASS.key -> R.string.kledd_draw_own_pass
             BooleanSetting.KLEDD_WHOLE_OUTPUTS.key -> R.string.kledd_whole_outputs
             BooleanSetting.KLEDD_NO_FLOAT_CONTROLS.key -> R.string.kledd_no_float_controls
@@ -68,7 +87,11 @@ object KleddTestSwitches {
     fun statusText(context: Context): String {
         val baseline = if (isTested(BASELINE)) "\u2705 tested" else "not tested yet"
         val last = lastRun()
-        val lastText = if (last == "none") "none yet" else titleOf(context, last)
+        val lastText = if (last == "none") {
+            "none yet"
+        } else {
+            last.split("+").joinToString(" + ") { titleOf(context, it) }
+        }
         val count = group.count { isTested(it.key) }
         return "No switch on (plain run): $baseline\n" +
             "Switches tested: $count of ${group.size}\n" +
