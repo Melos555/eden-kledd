@@ -172,6 +172,7 @@ class SettingsFragmentPresenter(
             MenuTag.SECTION_ROOT -> addConfigSettings(sl)
             MenuTag.SECTION_SYSTEM -> addSystemSettings(sl)
             MenuTag.SECTION_RENDERER -> addGraphicsSettings(sl)
+            MenuTag.SECTION_KLEDD_SWITCHBOARD -> addKleddSwitchboard(sl)
             MenuTag.SECTION_FRAME_GEN -> addFrameGenSettings(sl)
             MenuTag.SECTION_POST_PROCESSING -> addPostProcessingSettings(sl)
             MenuTag.SECTION_PERFORMANCE_STATS -> addPerformanceOverlaySettings(sl)
@@ -526,6 +527,31 @@ class SettingsFragmentPresenter(
     }
 
     // TODO(crueter): sub-submenus?
+    // [Kledd] Test switchboard, opened from the settings front page.
+    private fun addKleddSwitchboard(sl: ArrayList<SettingsItem>) {
+        sl.apply {
+            add(
+                RunnableSetting(
+                    titleId = R.string.kledd_switchboard_status,
+                    descriptionString = KleddTestSwitches.statusText(context),
+                    isRunnable = false
+                ) {}
+            )
+            add(BooleanSetting.KLEDD_SWITCHBOARD_MULTI.key)
+            KleddTestSwitches.group.forEach { add(it.key) }
+            add(
+                RunnableSetting(
+                    titleId = R.string.kledd_switchboard_reset,
+                    descriptionId = R.string.kledd_switchboard_reset_description,
+                    isRunnable = true
+                ) {
+                    KleddTestSwitches.clearTested()
+                    settingsViewModel.setReloadListAndNotifyDataset(true)
+                }
+            )
+        }
+    }
+
     private fun addGraphicsSettings(sl: ArrayList<SettingsItem>) {
         sl.apply {
             add(IntSetting.RENDERER_RESOLUTION.key)
@@ -560,26 +586,6 @@ class SettingsFragmentPresenter(
             add(BooleanSetting.FIX_BLOOM_EFFECTS.key)
             add(BooleanSetting.EMULATE_BGR565.key)
 
-            add(HeaderSetting(R.string.kledd_switchboard_header))
-            add(
-                RunnableSetting(
-                    titleId = R.string.kledd_switchboard_status,
-                    descriptionString = KleddTestSwitches.statusText(context),
-                    isRunnable = false
-                ) {}
-            )
-            add(BooleanSetting.KLEDD_SWITCHBOARD_MULTI.key)
-            KleddTestSwitches.group.forEach { add(it.key) }
-            add(
-                RunnableSetting(
-                    titleId = R.string.kledd_switchboard_reset,
-                    descriptionId = R.string.kledd_switchboard_reset_description,
-                    isRunnable = true
-                ) {
-                    KleddTestSwitches.clearTested()
-                    settingsViewModel.setReloadListAndNotifyDataset(true)
-                }
-            )
             add(HeaderSetting(R.string.kledd_header))
             add(IntSetting.KLEDD_ASYNC_UNSWIZZLE_MODE.key)
             add(IntSetting.KLEDD_ASTC_RECOMPRESSION.key)

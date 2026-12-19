@@ -1930,6 +1930,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_deindex_pad_one">One extra triangle</string>
     <string name="kledd_deindex_pad_two">Two extra triangles</string>
     <string name="kledd_switchboard_header">Kledd test switchboard (one at a time)</string>
+    <string name="kledd_switchboard_home_description">Test switches for the PowerVR confetti hunt. Green = already tested.</string>
     <string name="kledd_switchboard_status">Switchboard status</string>
     <string name="kledd_switchboard_baseline">No switch (plain run)</string>
     <string name="kledd_switchboard_reset">Reset tested marks</string>
