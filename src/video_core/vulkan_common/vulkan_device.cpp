@@ -503,6 +503,13 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     is_blit_depth24_stencil8_supported = TestDepthStencilBlits(VK_FORMAT_D24_UNORM_S8_UINT);
     is_blit_depth32_stencil8_supported = TestDepthStencilBlits(VK_FORMAT_D32_SFLOAT_S8_UINT);
     is_optimal_astc_supported = ComputeIsOptimalAstcSupported();
+    LOG_INFO(Render_Vulkan,
+             "[Kledd] GPU id: vendor 0x{:x} device 0x{:x} driverID {} driverName '{}' "
+             "driverInfo '{}' driverVersion 0x{:x} api 0x{:x}",
+             properties.properties.vendorID, properties.properties.deviceID,
+             static_cast<u32>(properties.driver.driverID), properties.driver.driverName,
+             properties.driver.driverInfo, properties.properties.driverVersion,
+             properties.properties.apiVersion);
     LOG_INFO(Render_Vulkan, "[Kledd] Native ASTC: {}, native BC: {}", is_optimal_astc_supported,
              static_cast<bool>(features.features.textureCompressionBC));
     is_warp_potentially_bigger = !extensions.subgroup_size_control ||

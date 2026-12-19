@@ -105,6 +105,9 @@ struct RuntimeInfo {
     /// [Kledd] Negate gl_Position.y in this (last pre-rasterization) stage
     bool kledd_flip_y{};
     bool kledd_whole_outputs{};
+    // [Kledd] corner probe: 1 = fragment shaders paint their first varying as color,
+    // 2 = vertex shaders also replace that varying with a color per corner (VertexIndex & 3).
+    u32 kledd_probe{};
     /// Use storage buffers instead of global pointers on GLASM
     bool glasm_use_storage_buffers{};
 

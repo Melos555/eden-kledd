@@ -828,6 +828,12 @@ struct Values {
                                                  Category::RendererHacks};
     SwitchableSetting<bool> kledd_no_push_descriptor{linkage, false, "kledd_no_push_descriptor",
                                                      Category::RendererHacks};
+    // [Kledd] Corner probe: fragment shaders paint their first varying as color (uv view);
+    // the ids variant also makes vertex shaders write a fixed color per corner.
+    SwitchableSetting<bool> kledd_probe_uv{linkage, false, "kledd_probe_uv",
+                                           Category::RendererHacks};
+    SwitchableSetting<bool> kledd_probe_ids{linkage, false, "kledd_probe_ids",
+                                            Category::RendererHacks};
     // [Kledd] Android switchboard: allow several test switches on at once.
     Setting<bool> kledd_switchboard_multi{linkage, false, "kledd_switchboard_multi",
                                           Category::RendererHacks};

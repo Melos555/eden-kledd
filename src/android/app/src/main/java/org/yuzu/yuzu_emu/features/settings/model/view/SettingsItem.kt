@@ -527,6 +527,20 @@ abstract class SettingsItem(
             )
             put(
                 SwitchSetting(
+                    BooleanSetting.KLEDD_PROBE_UV,
+                    titleId = R.string.kledd_probe_uv,
+                    descriptionId = R.string.kledd_probe_uv_description
+                )
+            )
+            put(
+                SwitchSetting(
+                    BooleanSetting.KLEDD_PROBE_IDS,
+                    titleId = R.string.kledd_probe_ids,
+                    descriptionId = R.string.kledd_probe_ids_description
+                )
+            )
+            put(
+                SwitchSetting(
                     BooleanSetting.DISABLE_MACRO_HLE,
                     titleId = R.string.kledd_macro_hle_off,
                     descriptionId = R.string.kledd_macro_hle_off_description

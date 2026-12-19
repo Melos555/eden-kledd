@@ -319,6 +319,15 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
             break;
         }
         info.kledd_flip_y = last_pre_raster && key.state.kledd_flip_y != 0;
+        if (Settings::values.kledd_probe_uv.GetValue() ||
+            Settings::values.kledd_probe_ids.GetValue()) {
+            if (stage == Shader::Stage::Fragment) {
+                info.kledd_probe = 1;
+            } else if (stage == Shader::Stage::VertexB &&
+                       Settings::values.kledd_probe_ids.GetValue()) {
+                info.kledd_probe = 2;
+            }
+        }
         info.kledd_whole_outputs =
             stage == Shader::Stage::VertexB && Settings::values.kledd_whole_outputs.GetValue();
     }

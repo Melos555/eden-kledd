@@ -147,6 +147,68 @@ void EmitPrologue(EmitContext& ctx) {
     }
 }
 
+// [Kledd] Corner probe. Fragment: paint the first float varying as (x, y, 0, 1).
+// Vertex (probe 2): replace the first varying with a color per corner: VertexIndex & 3 ->
+// 0 black, 1 red, 2 green, 3 yellow (the same colors a correct 0..1 uv gives).
+static void KleddCornerProbe(EmitContext& ctx) {
+    if (ctx.stage == Stage::Fragment) {
+        if (!Sirit::ValidId(ctx.frag_color[0]) ||
+            ctx.runtime_info.color_output_types[0] != AttributeType::Float) {
+            return;
+        }
+        for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+            const InputGenericInfo& info{ctx.input_generics[index]};
+            if (!Sirit::ValidId(info.id) || info.load_op != InputGenericLoadOp::None) {
+                continue;
+            }
+            const Id value{ctx.OpLoad(ctx.F32[4], info.id)};
+            const Id x{ctx.OpCompositeExtract(ctx.F32[1], value, 0u)};
+            const Id y{ctx.OpCompositeExtract(ctx.F32[1], value, 1u)};
+            ctx.OpStore(ctx.frag_color[0],
+                        ctx.OpCompositeConstruct(ctx.F32[4], x, y, ctx.f32_zero_value,
+                                                 ctx.Const(1.0f)));
+            return;
+        }
+        return;
+    }
+    if (ctx.stage != Stage::VertexB || ctx.runtime_info.kledd_probe != 2 ||
+        !Sirit::ValidId(ctx.vertex_index)) {
+        return;
+    }
+    for (size_t index = 0; index < IR::NUM_GENERICS; ++index) {
+        const GenericElementInfo& info{ctx.output_generics[index][0]};
+        if (!Sirit::ValidId(info.id) || info.first_element != 0) {
+            continue;
+        }
+        const Id corner{ctx.OpBitwiseAnd(ctx.U32[1], ctx.OpLoad(ctx.U32[1], ctx.vertex_index),
+                                         ctx.Const(3u))};
+        const Id one{ctx.Const(1.0f)};
+        const Id is_right{ctx.OpINotEqual(ctx.U1, ctx.OpBitwiseAnd(ctx.U32[1], corner,
+                                                                   ctx.Const(1u)),
+                                          ctx.u32_zero_value)};
+        const Id is_bottom{ctx.OpUGreaterThanEqual(ctx.U1, corner, ctx.Const(2u))};
+        const Id r{ctx.OpSelect(ctx.F32[1], is_right, one, ctx.f32_zero_value)};
+        const Id g{ctx.OpSelect(ctx.F32[1], is_bottom, one, ctx.f32_zero_value)};
+        Id value{};
+        switch (info.num_components) {
+        case 1:
+            value = r;
+            break;
+        case 2:
+            value = ctx.OpCompositeConstruct(ctx.F32[2], r, g);
+            break;
+        case 3:
+            value = ctx.OpCompositeConstruct(ctx.F32[3], r, g, ctx.f32_zero_value);
+            break;
+        default:
+            value = ctx.OpCompositeConstruct(ctx.F32[4], r, g, ctx.f32_zero_value, one);
+            break;
+        }
+        ctx.OpStore(info.id, value);
+        return;
+    }
+}
+
 void EmitEpilogue(EmitContext& ctx) {
     if (ctx.stage == Stage::VertexB && ctx.runtime_info.convert_depth_mode &&
         !ctx.profile.support_native_ndc) {
@@ -162,6 +224,9 @@ void EmitEpilogue(EmitContext& ctx) {
     }
     if (ctx.stage == Stage::Fragment) {
         AlphaTest(ctx);
+    }
+    if (ctx.runtime_info.kledd_probe != 0) {
+        KleddCornerProbe(ctx);
     }
 }
 

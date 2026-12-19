@@ -1936,6 +1936,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_switchboard_reset_description">Clears the green marks so a new round of tests starts fresh.</string>
     <string name="kledd_switchboard_multi">Allow several switches at once</string>
     <string name="kledd_switchboard_multi_description">Off: turning a test switch on turns the others off. On: any mix can be on together. A mixed run is remembered as a combo and doesn\'t turn single switches green.</string>
+    <string name="kledd_probe_uv">[Kledd] Corner probe: show texture coordinates</string>
+    <string name="kledd_probe_uv_description">Paints every surface with its texture coordinates instead of its texture (red = across, green = down). A correct rectangle fades black, red, green, yellow corner to corner. The picture will look like colored blocks. Restart the game after changing.</string>
+    <string name="kledd_probe_ids">[Kledd] Corner probe: color each corner</string>
+    <string name="kledd_probe_ids_description">Vertex shaders give each corner a fixed color (black, red, green, yellow) and surfaces show those colors. Tells whether corner 3 arrives broken even when the shader math is skipped. Restart the game after changing.</string>
     <string name="kledd_kenji_mode">[Kledd] Kenji mode (no extra extensions)</string>
     <string name="kledd_kenji_mode_description">Turns off every Vulkan extension Kenji-NX never uses: provoking vertex, maintenance 5 to 8, push descriptors, transform feedback, line rasterization, color write enable, border color swizzle, quad control, cubic filtering. Restart the game after changing.</string>
     <string name="kledd_macro_hle_off">[Kledd] Macro HLE off (like Kenji)</string>

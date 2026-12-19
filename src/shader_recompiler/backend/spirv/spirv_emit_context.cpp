@@ -1553,6 +1553,12 @@ void EmitContext::DefineInputs(const IR::Program& program) {
     } else if (loads[IR::Attribute::BaseInstance]) {
         base_instance = DefineInput(*this, U32[1], true, spv::BuiltIn::BaseInstance);
     }
+    // [Kledd] corner probe: vertex shaders need gl_VertexIndex.
+    const bool kledd_probe_ids = runtime_info.kledd_probe == 2 && stage == Stage::VertexB &&
+                                 !loads[IR::Attribute::VertexId];
+    if (kledd_probe_ids) {
+        vertex_index = DefineInput(*this, U32[1], true, spv::BuiltIn::VertexIndex);
+    }
     if (loads[IR::Attribute::VertexId]) {
         if (profile.support_vertex_instance_id) {
             vertex_id = DefineInput(*this, U32[1], true, spv::BuiltIn::VertexId);
