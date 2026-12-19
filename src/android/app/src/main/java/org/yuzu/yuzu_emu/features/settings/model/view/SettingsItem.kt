@@ -527,6 +527,13 @@ abstract class SettingsItem(
             )
             put(
                 SwitchSetting(
+                    BooleanSetting.DISABLE_MACRO_HLE,
+                    titleId = R.string.kledd_macro_hle_off,
+                    descriptionId = R.string.kledd_macro_hle_off_description
+                )
+            )
+            put(
+                SwitchSetting(
                     BooleanSetting.KLEDD_NO_PROVOKING_VERTEX,
                     titleId = R.string.kledd_no_provoking_vertex,
                     descriptionId = R.string.kledd_no_provoking_vertex_description

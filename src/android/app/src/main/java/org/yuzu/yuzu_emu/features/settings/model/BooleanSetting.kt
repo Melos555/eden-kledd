@@ -53,6 +53,7 @@ enum class BooleanSetting(override val key: String) : AbstractBooleanSetting {
     KLEDD_WHOLE_OUTPUTS("kledd_whole_outputs"),
     KLEDD_NO_FLOAT_CONTROLS("kledd_no_float_controls"),
     KLEDD_KENJI_MODE("kledd_kenji_mode"),
+    DISABLE_MACRO_HLE("disable_macro_hle"),
     KLEDD_NO_PROVOKING_VERTEX("kledd_no_provoking_vertex"),
     KLEDD_NO_MAINTENANCE("kledd_no_maintenance"),
     KLEDD_NO_PUSH_DESCRIPTOR("kledd_no_push_descriptor"),

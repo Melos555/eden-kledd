@@ -20,6 +20,7 @@ object KleddTestSwitches {
 
     val group = listOf(
         BooleanSetting.KLEDD_KENJI_MODE,
+        BooleanSetting.DISABLE_MACRO_HLE,
         BooleanSetting.KLEDD_NO_PROVOKING_VERTEX,
         BooleanSetting.KLEDD_NO_MAINTENANCE,
         BooleanSetting.KLEDD_NO_PUSH_DESCRIPTOR,
@@ -71,6 +72,7 @@ object KleddTestSwitches {
     private fun titleOf(context: Context, key: String): String {
         val id = when (key) {
             BooleanSetting.KLEDD_KENJI_MODE.key -> R.string.kledd_kenji_mode
+            BooleanSetting.DISABLE_MACRO_HLE.key -> R.string.kledd_macro_hle_off
             BooleanSetting.KLEDD_NO_PROVOKING_VERTEX.key -> R.string.kledd_no_provoking_vertex
             BooleanSetting.KLEDD_NO_MAINTENANCE.key -> R.string.kledd_no_maintenance
             BooleanSetting.KLEDD_NO_PUSH_DESCRIPTOR.key -> R.string.kledd_no_push_descriptor

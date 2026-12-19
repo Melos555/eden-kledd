@@ -1938,6 +1938,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_switchboard_multi_description">Off: turning a test switch on turns the others off. On: any mix can be on together. A mixed run is remembered as a combo and doesn't turn single switches green.</string>
     <string name="kledd_kenji_mode">[Kledd] Kenji mode (no extra extensions)</string>
     <string name="kledd_kenji_mode_description">Turns off every Vulkan extension Kenji-NX never uses: provoking vertex, maintenance 5 to 8, push descriptors, transform feedback, line rasterization, color write enable, border color swizzle, quad control, cubic filtering. Restart the game after changing.</string>
+    <string name="kledd_macro_hle_off">[Kledd] Macro HLE off (like Kenji)</string>
+    <string name="kledd_macro_hle_off_description">Runs the game's GPU macros as real macro code instead of Eden's shortcuts. Kenji-NX on this phone has Macro HLE off. Restart the game after changing.</string>
     <string name="kledd_no_provoking_vertex">[Kledd] No provoking vertex extension</string>
     <string name="kledd_no_provoking_vertex_description">Turns off VK_EXT_provoking_vertex, so every triangle uses the Vulkan default lead corner like Kenji-NX. Restart the game after changing.</string>
     <string name="kledd_no_maintenance">[Kledd] No maintenance 5 to 8</string>
