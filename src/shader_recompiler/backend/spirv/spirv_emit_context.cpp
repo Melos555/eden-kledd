@@ -1651,9 +1651,10 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
             // [Kledd] gl_PerVertex { vec4 gl_Position; } block + private copy stored at the end.
             const Id block_type{TypeStruct(F32[4])};
             Decorate(block_type, spv::Decoration::Block);
-            MemberDecorate(block_type, 0, spv::Decoration::BuiltIn, spv::BuiltIn::Position);
+            MemberDecorate(block_type, 0U, spv::Decoration::BuiltIn,
+                           static_cast<u32>(spv::BuiltIn::Position));
             Name(block_type, "gl_PerVertex");
-            MemberName(block_type, 0, "gl_Position");
+            MemberName(block_type, 0U, "gl_Position");
             const Id block{AddGlobalVariable(TypePointer(spv::StorageClass::Output, block_type),
                                              spv::StorageClass::Output)};
             interfaces.push_back(block);
