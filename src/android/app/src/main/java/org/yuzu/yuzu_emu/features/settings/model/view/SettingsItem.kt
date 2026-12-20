@@ -527,6 +527,13 @@ abstract class SettingsItem(
             )
             put(
                 SwitchSetting(
+                    BooleanSetting.KLEDD_PERVERTEX,
+                    titleId = R.string.kledd_pervertex,
+                    descriptionId = R.string.kledd_pervertex_description
+                )
+            )
+            put(
+                SwitchSetting(
                     BooleanSetting.KLEDD_PROBE_UV,
                     titleId = R.string.kledd_probe_uv,
                     descriptionId = R.string.kledd_probe_uv_description

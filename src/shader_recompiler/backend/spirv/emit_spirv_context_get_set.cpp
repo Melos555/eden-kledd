@@ -66,7 +66,7 @@ std::optional<OutAttr> OutputAttrPointer(EmitContext& ctx, IR::Attribute attr) {
     case IR::Attribute::PositionW: {
         const u32 element{static_cast<u32>(attr) % 4};
         const Id element_id{ctx.Const(element)};
-        return OutputAccessChain(ctx, ctx.kledd_out_f32, ctx.output_position, element_id);
+        return OutputAccessChain(ctx, ctx.kledd_out_pos_f32, ctx.output_position, element_id);
     }
     case IR::Attribute::ClipDistance0:
     case IR::Attribute::ClipDistance1:

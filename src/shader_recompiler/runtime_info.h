@@ -108,6 +108,8 @@ struct RuntimeInfo {
     // [Kledd] corner probe: 1 = fragment shaders paint their first varying as color,
     // 2 = vertex shaders also replace that varying with a color per corner (VertexIndex & 3).
     u32 kledd_probe{};
+    // [Kledd] declare the vertex position inside a gl_PerVertex block (like glslang / Ryujinx).
+    bool kledd_pervertex{};
     /// Use storage buffers instead of global pointers on GLASM
     bool glasm_use_storage_buffers{};
 

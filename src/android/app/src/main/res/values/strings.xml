@@ -1937,6 +1937,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
     <string name="kledd_switchboard_reset_description">Clears the green marks so a new round of tests starts fresh.</string>
     <string name="kledd_switchboard_multi">Allow several switches at once</string>
     <string name="kledd_switchboard_multi_description">Off: turning a test switch on turns the others off. On: any mix can be on together. A mixed run is remembered as a combo and doesn\'t turn single switches green.</string>
+    <string name="kledd_pervertex">[Kledd] Position in a gl_PerVertex block (like Kenji)</string>
+    <string name="kledd_pervertex_description">Vertex shaders declare their screen position inside a gl_PerVertex block, the way Kenji-NX and most Vulkan games do, instead of as a loose variable. Works together with the corner probes. Restart the game after changing.</string>
     <string name="kledd_probe_uv">[Kledd] Corner probe: show texture coordinates</string>
     <string name="kledd_probe_uv_description">Paints every surface with its texture coordinates instead of its texture (red = across, green = down). A correct rectangle fades black, red, green, yellow corner to corner. The picture will look like colored blocks. Restart the game after changing.</string>
     <string name="kledd_probe_ids">[Kledd] Corner probe: color each corner</string>

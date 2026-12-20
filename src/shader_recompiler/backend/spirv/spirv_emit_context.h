@@ -253,11 +253,14 @@ public:
     // [Kledd] whole-vector output test: pointer type used for position/generic component stores,
     // and the private copies that get stored to the real outputs in the epilogue.
     Id kledd_out_f32{};
+    Id kledd_out_pos_f32{};
     bool kledd_shadow_outputs{};
+    bool kledd_pervertex{};
     struct KleddShadow {
         Id shadow;
         Id real;
         Id type;
+        bool real_is_block{};
     };
     std::vector<KleddShadow> kledd_shadows;
     Id output_u32{};

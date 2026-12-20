@@ -567,6 +567,10 @@ void EmitContext::DefineCommonTypes(const Info& info) {
     kledd_out_f32 = kledd_shadow_outputs
                         ? Name(TypePointer(spv::StorageClass::Private, F32[1]), "kledd_private_f32")
                         : output_f32;
+    kledd_pervertex = runtime_info.kledd_pervertex && stage == Stage::VertexB;
+    kledd_out_pos_f32 = (kledd_shadow_outputs || kledd_pervertex)
+                            ? TypePointer(spv::StorageClass::Private, F32[1])
+                            : output_f32;
 
     if (info.uses_int8 && profile.support_int8) {
         AddCapability(spv::Capability::Int8);
@@ -858,7 +862,7 @@ void EmitContext::DefineAttributeMemAccess(const Info& info) {
         size_t label_index{0};
         if (info.stores.AnyComponent(IR::Attribute::PositionX)) {
             AddLabel(labels[label_index]);
-            const Id pointer{OpAccessChain(kledd_out_f32, output_position, masked_index)};
+            const Id pointer{OpAccessChain(kledd_out_pos_f32, output_position, masked_index)};
             OpStore(pointer, store_value);
             OpReturn();
             ++label_index;
@@ -1643,8 +1647,28 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
     const std::optional<u32> invocations{program.invocations};
     if (runtime_info.convert_depth_mode || runtime_info.kledd_flip_y ||
         info.stores.AnyComponent(IR::Attribute::PositionX) || stage == Stage::VertexB) {
-        output_position = KleddShadowOutput(
-            *this, DefineOutput(*this, F32[4], invocations, spv::BuiltIn::Position), F32[4]);
+        if (kledd_pervertex && !invocations) {
+            // [Kledd] gl_PerVertex { vec4 gl_Position; } block + private copy stored at the end.
+            const Id block_type{TypeStruct(F32[4])};
+            Decorate(block_type, spv::Decoration::Block);
+            MemberDecorate(block_type, 0, spv::Decoration::BuiltIn, spv::BuiltIn::Position);
+            Name(block_type, "gl_PerVertex");
+            MemberName(block_type, 0, "gl_Position");
+            const Id block{AddGlobalVariable(TypePointer(spv::StorageClass::Output, block_type),
+                                             spv::StorageClass::Output)};
+            interfaces.push_back(block);
+            const Id shadow{AddGlobalVariable(TypePointer(spv::StorageClass::Private, F32[4]),
+                                              spv::StorageClass::Private)};
+            Name(shadow, "kledd_position");
+            if (profile.supported_spirv >= 0x00010400) {
+                interfaces.push_back(shadow);
+            }
+            kledd_shadows.push_back({shadow, block, F32[4], true});
+            output_position = shadow;
+        } else {
+            output_position = KleddShadowOutput(
+                *this, DefineOutput(*this, F32[4], invocations, spv::BuiltIn::Position), F32[4]);
+        }
     }
     if (info.stores[IR::Attribute::PointSize] || runtime_info.fixed_state_point_size) {
         if (stage == Stage::Fragment) {

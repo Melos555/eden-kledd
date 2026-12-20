@@ -220,7 +220,13 @@ void EmitEpilogue(EmitContext& ctx) {
     }
     // [Kledd] Whole-vector output test: store each private copy to its real output once.
     for (const auto& shadow : ctx.kledd_shadows) {
-        ctx.OpStore(shadow.real, ctx.OpLoad(shadow.type, shadow.shadow));
+        const Id value{ctx.OpLoad(shadow.type, shadow.shadow)};
+        if (shadow.real_is_block) {
+            const Id pointer{ctx.TypePointer(spv::StorageClass::Output, shadow.type)};
+            ctx.OpStore(ctx.OpAccessChain(pointer, shadow.real, ctx.u32_zero_value), value);
+        } else {
+            ctx.OpStore(shadow.real, value);
+        }
     }
     if (ctx.stage == Stage::Fragment) {
         AlphaTest(ctx);

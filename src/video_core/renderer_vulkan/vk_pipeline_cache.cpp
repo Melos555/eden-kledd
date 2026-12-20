@@ -328,6 +328,8 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
                 info.kledd_probe = 2;
             }
         }
+        info.kledd_pervertex =
+            stage == Shader::Stage::VertexB && Settings::values.kledd_pervertex.GetValue();
         info.kledd_whole_outputs =
             stage == Shader::Stage::VertexB && Settings::values.kledd_whole_outputs.GetValue();
     }

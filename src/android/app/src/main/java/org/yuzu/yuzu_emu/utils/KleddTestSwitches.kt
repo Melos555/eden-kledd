@@ -19,6 +19,7 @@ object KleddTestSwitches {
     private const val KEY_LAST = "last_run"
 
     val group = listOf(
+        BooleanSetting.KLEDD_PERVERTEX,
         BooleanSetting.KLEDD_PROBE_UV,
         BooleanSetting.KLEDD_PROBE_IDS,
         BooleanSetting.KLEDD_KENJI_MODE,
@@ -74,6 +75,7 @@ object KleddTestSwitches {
     private fun titleOf(context: Context, key: String): String {
         val id = when (key) {
             BooleanSetting.KLEDD_KENJI_MODE.key -> R.string.kledd_kenji_mode
+            BooleanSetting.KLEDD_PERVERTEX.key -> R.string.kledd_pervertex
             BooleanSetting.KLEDD_PROBE_UV.key -> R.string.kledd_probe_uv
             BooleanSetting.KLEDD_PROBE_IDS.key -> R.string.kledd_probe_ids
             BooleanSetting.DISABLE_MACRO_HLE.key -> R.string.kledd_macro_hle_off

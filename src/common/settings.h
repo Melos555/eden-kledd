@@ -834,6 +834,9 @@ struct Values {
                                            Category::RendererHacks};
     SwitchableSetting<bool> kledd_probe_ids{linkage, false, "kledd_probe_ids",
                                             Category::RendererHacks};
+    // [Kledd] PowerVR test: declare gl_Position inside a gl_PerVertex block like Kenji-NX.
+    SwitchableSetting<bool> kledd_pervertex{linkage, false, "kledd_pervertex",
+                                            Category::RendererHacks};
     // [Kledd] Android switchboard: allow several test switches on at once.
     Setting<bool> kledd_switchboard_multi{linkage, false, "kledd_switchboard_multi",
                                           Category::RendererHacks};
