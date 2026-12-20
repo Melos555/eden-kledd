@@ -1647,7 +1647,7 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
     const std::optional<u32> invocations{program.invocations};
     if (runtime_info.convert_depth_mode || runtime_info.kledd_flip_y ||
         info.stores.AnyComponent(IR::Attribute::PositionX) || stage == Stage::VertexB) {
-        if (kledd_pervertex && !invocations) {
+        if (kledd_pervertex) {
             // [Kledd] gl_PerVertex { vec4 gl_Position; } block + private copy stored at the end.
             const Id block_type{TypeStruct(F32[4])};
             Decorate(block_type, spv::Decoration::Block);
