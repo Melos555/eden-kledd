@@ -27,11 +27,11 @@ jobs:
         run: |
           if [ -n "$KS" ]; then echo "$KS" | base64 -d > plink.jks; else echo "::warning::No PLINK_KEYSTORE secret, using a throwaway signing key"; fi
           ./build.sh
-      - name: Test pitch accuracy and draw the screens
-        run: mkdir -p shots && cd test && gradle test --console=plain
       - run: echo "NAME=#${GITHUB_RUN_NUMBER} [plink ${GITHUB_SHA::7}] apk" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with: { name: '${{ env.NAME }}', path: out/Plink.apk }
+      - name: Test pitch accuracy and draw the screens
+        run: mkdir -p shots && cd test && gradle test --console=plain
       - uses: actions/upload-artifact@v4
         if: always()
         with: { name: screens, path: shots/, if-no-files-found: ignore }

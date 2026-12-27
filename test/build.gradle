@@ -1,9 +1,9 @@
 plugins { id 'java' }
-repositories { google(); mavenCentral() }
+repositories { maven { url = 'https://maven-central.storage-download.googleapis.com/maven2' }; google(); mavenCentral() }
 dependencies {
     testImplementation 'org.robolectric:robolectric:4.14.1'
     testImplementation 'junit:junit:4.13.2'
     testImplementation files(System.getenv('AJ'))
     testImplementation files('../out/cls')
 }
-test { maxHeapSize = '3g'; testLogging { showStandardStreams = true; exceptionFormat = 'full' } }
+test { systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'; systemProperty 'robolectric.dependency.repo.id', 'mirror'; maxHeapSize = '3g'; testLogging { showStandardStreams = true; exceptionFormat = 'full' } }
