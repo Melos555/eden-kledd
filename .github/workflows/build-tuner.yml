@@ -18,7 +18,7 @@ jobs:
         with: { distribution: temurin, java-version: '21' }
       - name: Android SDK
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null || true
           echo "AJ=$ANDROID_HOME/platforms/android-35/android.jar" >> "$GITHUB_ENV"
           echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
       - name: Build APK
