@@ -3,7 +3,7 @@ repositories { google(); mavenCentral() }
 dependencies {
     testImplementation 'org.robolectric:robolectric:4.14.1'
     testImplementation 'junit:junit:4.13.2'
-    testCompileOnly files(System.getenv('AJ'))
+    testImplementation files(System.getenv('AJ'))
     testImplementation files('../out/cls')
 }
 test { maxHeapSize = '3g'; testLogging { showStandardStreams = true; exceptionFormat = 'full' } }
