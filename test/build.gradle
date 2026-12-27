@@ -1,6 +1,13 @@
 plugins { id 'java' }
 repositories { maven { url = 'https://maven-central.storage-download.googleapis.com/maven2' }; google(); mavenCentral() }
+configurations { aar }
+def aarJars = layout.buildDirectory.dir('aar')
+tasks.register('unaar') {
+    doLast { configurations.aar.each { f -> copy { from zipTree(f); include 'classes.jar'; rename { f.name + '.jar' }; into aarJars } } }
+}
 dependencies {
+    aar 'androidx.test:monitor:1.7.2@aar', 'androidx.tracing:tracing:1.1.0@aar'
+    testImplementation fileTree(aarJars) { builtBy 'unaar' }
     testImplementation 'org.robolectric:robolectric:4.14.1'
     testImplementation 'junit:junit:4.13.2'
     testImplementation files(System.getenv('AJ'))

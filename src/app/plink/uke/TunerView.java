@@ -205,8 +205,12 @@ final class TunerView extends View {
     @Override public boolean onTouchEvent(MotionEvent e) {
         if (e.getAction() == MotionEvent.ACTION_DOWN) return true;
         if (e.getAction() == MotionEvent.ACTION_UP && t.tuning.midi.length == 4) {
-            for (int i = 0; i < 4; i++)
-                if (Math.hypot(e.getX() - px[i], e.getY() - py[i]) < 38 * dp && onPeg != null) { performClick(); onPeg.tap(i); break; }
+            int hit = -1; double best = 38 * dp;
+            for (int i = 0; i < 4; i++) {
+                double d = Math.hypot(e.getX() - px[i], e.getY() - py[i]);
+                if (d < best) { best = d; hit = i; }
+            }
+            if (hit >= 0 && onPeg != null) { performClick(); onPeg.tap(hit); }
         }
         return true;
     }
