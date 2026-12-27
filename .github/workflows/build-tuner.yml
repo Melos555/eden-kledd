@@ -1,0 +1,37 @@
+name: Build Plink (ukulele tuner)
+on:
+  push:
+    branches: ['kledd-tuner*']
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - name: Android SDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+          echo "AJ=$ANDROID_HOME/platforms/android-35/android.jar" >> "$GITHUB_ENV"
+          echo "BT=$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_ENV"
+      - name: Build APK
+        env:
+          KS: ${{ secrets.PLINK_KEYSTORE }}
+        run: |
+          if [ -n "$KS" ]; then echo "$KS" | base64 -d > plink.jks; else echo "::warning::No PLINK_KEYSTORE secret, using a throwaway signing key"; fi
+          ./build.sh
+      - name: Test pitch accuracy and draw the screens
+        run: mkdir -p shots && cd test && gradle test --console=plain
+      - run: echo "NAME=#${GITHUB_RUN_NUMBER} [plink ${GITHUB_SHA::7}] apk" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with: { name: '${{ env.NAME }}', path: out/Plink.apk }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: screens, path: shots/, if-no-files-found: ignore }

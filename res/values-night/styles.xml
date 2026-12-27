@@ -1,0 +1,12 @@
+<resources>
+    <color name="bg">#35122B</color><color name="ink">#FFE3EA</color>
+    <color name="chip">#55234A</color><color name="good">#6FE3D3</color>
+    <color name="rail">#8A4A74</color>
+    <bool name="light">false</bool>
+    <style name="App" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:colorAccent">#FF8FB0</item>
+    </style>
+</resources>

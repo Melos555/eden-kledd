@@ -1,0 +1,13 @@
+<resources>
+    <color name="bg">#FFC4D3</color><color name="ink">#4A1030</color>
+    <color name="chip">#FFE3EA</color><color name="good">#00695F</color>
+    <color name="rail">#D98BA3</color><color name="icon_bg">#FFC4D3</color>
+    <bool name="light">true</bool>
+    <style name="App" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorAccent">#B3245C</item>
+    </style>
+</resources>
